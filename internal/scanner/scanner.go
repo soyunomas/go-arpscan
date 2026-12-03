@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"go-arpscan/internal/oui"
 	"log"
+	"math"
 	"net"
 	"os"
 	"runtime"
@@ -31,6 +33,7 @@ type ScanResult struct {
 }
 
 type Config struct {
+	Context context.Context // optional caller cancellation
 	Interface         *net.Interface
 	IPs               []net.IP
 	VendorDB          *oui.VendorDB
@@ -128,7 +131,7 @@ func parseARPPacket(data []byte) int {
 			return -1
 		}
 		// Decodificación de LLC: DSAP (0xAA), SSAP (0xAA), Control (0x03)
-		if data[off] == 0xAA && data[off+1] == 0xAA && data[off+2] == 0x03 {
+		if data[off] == 0xAA && data[off+1] == 0xAA && data[off+2] == 0x03 && data[off+3] == 0 && data[off+4] == 0 && data[off+5] == 0 {
 			// Decodificación de SNAP: OUI (3 bytes), Protocolo (2 bytes)
 			snapProto := binary.BigEndian.Uint16(data[off+6 : off+8])
 			if snapProto == 0x0806 { // SNAP ARP
@@ -148,6 +151,7 @@ func sleepUntil(deadline time.Time, ctx context.Context) {
 	if d < 100*time.Microsecond {
 		// Busy-wait with yields. Zero allocations.
 		for time.Now().Before(deadline) {
+			if ctx.Err() != nil { return }
 			runtime.Gosched()
 		}
 		return
@@ -160,7 +164,68 @@ func sleepUntil(deadline time.Time, ctx context.Context) {
 	}
 }
 
-func StartScan(cfg *Config) (<-chan ScanResult, error) {
+// ScanStream delivers results and a single terminal error (nil on success).
+// Drain Results before reading Done. A caller that stops consuming can cancel
+// Config.Context; ScanTimeout also bounds blocked publication.
+type ScanStream struct {
+	Results <-chan ScanResult
+	Done <-chan error
+}
+
+var errScanComplete = errors.New("scan complete")
+
+func scanContext(cfg *Config) (context.Context, context.CancelCauseFunc, context.CancelFunc) {
+	parent := cfg.Context
+	if parent == nil { parent = context.Background() }
+	deadline, stop := context.WithTimeout(parent, cfg.ScanTimeout)
+	ctx, cancel := context.WithCancelCause(deadline)
+	return ctx, cancel, stop
+}
+
+func scanError(ctx context.Context) error {
+	err := context.Cause(ctx)
+	if errors.Is(err, errScanComplete) { return nil }
+	return err
+}
+
+func emitResult(ctx context.Context, results chan<- ScanResult, result ScanResult) bool {
+	select {
+	case results <- result:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// Fixed Ethernet/IPv4 offsets are valid only for this ARP layout.
+func validARPLayout(data []byte, off int) bool {
+	return off >= 0 && len(data) >= off+28 &&
+		binary.BigEndian.Uint16(data[off:off+2]) == 1 &&
+		binary.BigEndian.Uint16(data[off+2:off+4]) == 0x0800 &&
+		data[off+4] == 6 && data[off+5] == 4
+}
+
+func validateScan(cfg *Config) error {
+	if cfg == nil || cfg.Interface == nil { return fmt.Errorf("scan: missing interface") }
+	if len(cfg.Interface.HardwareAddr) != 6 { return fmt.Errorf("scan: interface %s has no Ethernet MAC", cfg.Interface.Name) }
+	if len(cfg.IPs) == 0 { return fmt.Errorf("scan: no targets") }
+	for _, ip := range cfg.IPs {
+		if ip.To4() == nil { return fmt.Errorf("scan: non-IPv4 target %v", ip) }
+	}
+	if cfg.ScanTimeout <= 0 || cfg.HostTimeout <= 0 || cfg.Retry < 1 || cfg.Interval < 0 ||
+		cfg.BackoffFactor <= 0 || math.IsNaN(cfg.BackoffFactor) || math.IsInf(cfg.BackoffFactor, 0) {
+		return fmt.Errorf("scan: invalid timing configuration")
+	}
+	if cfg.ArpSPA != nil && cfg.ArpSPA.To4() == nil { return fmt.Errorf("scan: invalid source IPv4 address") }
+	return nil
+}
+
+func StartScan(cfg *Config) (*ScanStream, error) {
+	if err := validateScan(cfg); err != nil { return nil, err }
+	ifaceIPNet, err := GetSrcIPNet(cfg.Interface)
+	if err != nil { return nil, err }
+	ifaceIPv4 := ifaceIPNet.IP.To4()
+	if ifaceIPv4 == nil { return nil, fmt.Errorf("scan: interface has no IPv4 address") }
 	// Timeout corto (10ms) para evitar bloqueo de goroutine al salir
 	handle, err := pcap.OpenLive(cfg.Interface.Name, int32(cfg.Snaplen), true, 10*time.Millisecond)
 	if err != nil {
@@ -180,64 +245,50 @@ func StartScan(cfg *Config) (<-chan ScanResult, error) {
 		return nil, fmt.Errorf("could not set BPF filter: %w", err)
 	}
 
-	results := make(chan ScanResult, 100) // Buffer pequeño
+	results := make(chan ScanResult, 100)
+	done := make(chan error, 1)
+	var pcapWriter *pcapgo.Writer
+	var captureFile *os.File
+	if cfg.PcapSaveFile != "" {
+		captureFile, err = os.Create(cfg.PcapSaveFile)
+		if err != nil { handle.Close(); return nil, fmt.Errorf("create pcap file: %w", err) }
+		pcapWriter = pcapgo.NewWriter(captureFile)
+		if err := pcapWriter.WriteFileHeader(uint32(cfg.Snaplen), handle.LinkType()); err != nil {
+			captureFile.Close(); handle.Close()
+			return nil, fmt.Errorf("write pcap header: %w", err)
+		}
+	}
+	ctx, cancel, stopTimeout := scanContext(cfg)
 
 	go func() {
-		defer close(results)
+		defer stopTimeout()
 		defer handle.Close()
-
-		var pcapWriter *pcapgo.Writer
-		if cfg.PcapSaveFile != "" {
-			f, err := os.Create(cfg.PcapSaveFile)
-			if err != nil {
-				log.Printf("CRITICAL: Could not create pcap file %q: %v.", cfg.PcapSaveFile, err)
-			} else {
-				defer f.Close()
-				pcapWriter = pcapgo.NewWriter(f)
-				if err := pcapWriter.WriteFileHeader(uint32(cfg.Snaplen), handle.LinkType()); err != nil {
-					pcapWriter = nil
-				}
-			}
-		}
-
 		targets := make(map[[4]byte]*Target, len(cfg.IPs))
-		targetList := make([]*Target, len(cfg.IPs))
-		for i, ip := range cfg.IPs {
-			t := &Target{IP: ip, Status: StatusPending}
-			targets[ipToKey(ip)] = t
-			targetList[i] = t
+		targetList := make([]*Target, 0, len(cfg.IPs))
+		for _, ip := range cfg.IPs {
+			key := ipToKey(ip.To4())
+			if _, exists := targets[key]; exists { continue }
+			t := &Target{IP: ip.To4(), Status: StatusPending}
+			targets[key] = t
+			targetList = append(targetList, t)
 		}
-
-		var pendingTargets int64 = int64(len(cfg.IPs))
-		ctx, cancel := context.WithTimeout(context.Background(), cfg.ScanTimeout)
-		defer cancel()
-
+		pendingTargets := int64(len(targetList))
 		var wgListener sync.WaitGroup
 		wgListener.Add(1)
 		go listener(ctx, &wgListener, handle, cfg, targets, results, pcapWriter, &pendingTargets, cancel)
-
-		ifaceIPNet, err := GetSrcIPNet(cfg.Interface)
-		if err != nil {
-			log.Printf("CRITICAL: could not get interface IP: %v", err)
-			cancel()
-			return
-		}
-
-		ifaceIPv4 := ifaceIPNet.IP.To4()
-		if ifaceIPv4 == nil {
-			log.Printf("CRITICAL: interface has no IPv4 address")
-			cancel()
-			return
-		}
-
-		var hostPart [net.IPv4len]byte
-		copy(hostPart[:], ifaceIPv4)
-		for i := 0; i < net.IPv4len; i++ {
-			hostPart[i] &^= ifaceIPNet.Mask[i]
-		}
+		defer func() {
+			cancel(errScanComplete)
+			wgListener.Wait()
+			err := scanError(ctx)
+			if captureFile != nil {
+				if closeErr := captureFile.Close(); err == nil && closeErr != nil { err = closeErr }
+			}
+			close(results)
+			done <- err
+			close(done)
+		}()
 
 		packetBuilder := newStandardPacketBuilder(handle, cfg.Interface, cfg)
-		var sourceIPStorage [net.IPv4len]byte
 
 		nextPacketTime := time.Now()
 
@@ -278,14 +329,7 @@ func StartScan(cfg *Config) (<-chan ScanResult, error) {
 					} else if cfg.ArpSPA != nil {
 						sourceIP = cfg.ArpSPA.To4()
 					} else {
-						dstMask := dstIPv4.DefaultMask()
-						if dstMask == nil {
-							dstMask = net.CIDRMask(24, 32)
-						}
-						for i := 0; i < net.IPv4len; i++ {
-							sourceIPStorage[i] = (dstIPv4[i] & dstMask[i]) | hostPart[i]
-						}
-						sourceIP = sourceIPStorage[:]
+						sourceIP = ifaceIPv4
 					}
 
 					if cfg.Verbosity >= 2 {
@@ -293,13 +337,13 @@ func StartScan(cfg *Config) (<-chan ScanResult, error) {
 							dstIPv4[0], dstIPv4[1], dstIPv4[2], dstIPv4[3],
 							sourceIP[0], sourceIP[1], sourceIP[2], sourceIP[3])
 					}
-					packetBuilder.send(sourceIP, dstIPv4)
+					if err := packetBuilder.send(sourceIP, dstIPv4); err != nil { cancel(fmt.Errorf("send ARP: %w", err)); return }
 					if cfg.ProgressBar != nil {
 						cfg.ProgressBar.Add(1)
 					}
 				}
 
-				nextPacketTime = nextPacketTime.Add(cfg.Interval)
+				nextPacketTime = time.Now().Add(cfg.Interval)
 			}
 
 			remaining := atomic.LoadInt64(&pendingTargets)
@@ -325,11 +369,9 @@ func StartScan(cfg *Config) (<-chan ScanResult, error) {
 			}
 		}
 
-		cancel() // Cancelamos contexto de listener explícitamente
-		wgListener.Wait()
 	}()
 
-	return results, nil
+	return &ScanStream{Results: results, Done: done}, nil
 }
 
 type standardPacketBuilder struct {
@@ -441,14 +483,10 @@ func (b *standardPacketBuilder) addLayer(layer gopacket.SerializableLayer) {
 	b.layerCount++
 }
 
-func (b *standardPacketBuilder) send(srcIP, dstIP net.IP) {
+func (b *standardPacketBuilder) send(srcIP, dstIP net.IP) error {
 	packetData, err := b.serialize(srcIP, dstIP)
-	if err != nil {
-		return
-	}
-	if err := b.handle.WritePacketData(packetData); err != nil && b.cfg.Verbosity >= 2 {
-		log.Printf("Error sending: %v", err)
-	}
+	if err != nil { return err }
+	return b.handle.WritePacketData(packetData)
 }
 
 func (b *standardPacketBuilder) serialize(srcIP, dstIP net.IP) ([]byte, error) {
@@ -463,7 +501,7 @@ func (b *standardPacketBuilder) serialize(srcIP, dstIP net.IP) ([]byte, error) {
 }
 
 // listener recibe paquetes utilizando el parser manual multi-formato de alto rendimiento.
-func listener(ctx context.Context, wg *sync.WaitGroup, handle *pcap.Handle, cfg *Config, targets map[[4]byte]*Target, results chan<- ScanResult, pcapWriter *pcapgo.Writer, pendingTargets *int64, cancel context.CancelFunc) {
+func listener(ctx context.Context, wg *sync.WaitGroup, handle *pcap.Handle, cfg *Config, targets map[[4]byte]*Target, results chan<- ScanResult, pcapWriter *pcapgo.Writer, pendingTargets *int64, cancel context.CancelCauseFunc) {
 	defer wg.Done()
 
 	for {
@@ -476,12 +514,13 @@ func listener(ctx context.Context, wg *sync.WaitGroup, handle *pcap.Handle, cfg 
 				if err == pcap.NextErrorTimeoutExpired {
 					continue
 				}
+				cancel(fmt.Errorf("read pcap: %w", err))
 				return
 			}
 
 			// Decodificación manual rápida de cabeceras de encapsulación
 			arpOff := parseARPPacket(data)
-			if arpOff == -1 {
+			if !validARPLayout(data, arpOff) {
 				continue
 			}
 
@@ -493,7 +532,7 @@ func listener(ctx context.Context, wg *sync.WaitGroup, handle *pcap.Handle, cfg 
 			// Guardar respuestas ARP Reply válidas si está configurado el pcapWriter
 			if arpOp == 2 && pcapWriter != nil { // 2 = ARP Reply
 				if err := pcapWriter.WritePacket(ci, data); err != nil {
-					log.Printf("pcap warning: %v", err)
+					cancel(fmt.Errorf("write pcap packet: %w", err)); return
 				}
 			}
 
@@ -520,22 +559,19 @@ func listener(ctx context.Context, wg *sync.WaitGroup, handle *pcap.Handle, cfg 
 
 			var rtt time.Duration
 			sentTime := atomic.LoadInt64(&target.LastSent)
-			if sentTime != 0 {
-				rtt = time.Since(time.Unix(0, sentTime))
-			}
+			if sentTime == 0 { continue } // unsolicited reply before our probe
+			rtt = time.Since(time.Unix(0, sentTime))
 
-			if atomic.CompareAndSwapInt32(&target.Status, StatusSent, StatusReplied) ||
-				atomic.CompareAndSwapInt32(&target.Status, StatusPending, StatusReplied) {
-				if atomic.AddInt64(pendingTargets, -1) == 0 {
-					cancel()
-				}
+			if atomic.CompareAndSwapInt32(&target.Status, StatusSent, StatusReplied) {
+				atomic.AddInt64(pendingTargets, -1)
 				if cfg.Verbosity >= 2 {
 					log.Printf("Target %s replied. RTT: %v", srcIPStr, rtt)
 				}
 			}
 
-			vendor := cfg.VendorDB.Lookup(srcMACStr)
-			results <- ScanResult{IP: srcIPStr, MAC: srcMACStr, RTT: rtt, Vendor: vendor}
+			var vendor string
+			if cfg.VendorDB != nil { vendor = cfg.VendorDB.Lookup(srcMACStr) }
+			if !emitResult(ctx, results, ScanResult{IP: srcIPStr, MAC: srcMACStr, RTT: rtt, Vendor: vendor}) { return }
 		}
 	}
 }

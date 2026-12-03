@@ -100,7 +100,8 @@ type fastTarget struct {
 
 // StartFastScan arranca el motor rápido. La firma es idéntica a StartScan
 // para que el runner alterne sin fricción.
-func StartFastScan(cfg *Config) (<-chan ScanResult, error) {
+func StartFastScan(cfg *Config) (*ScanStream, error) {
+	if err := validateScan(cfg); err != nil { return nil, err }
 	iface := cfg.Interface
 	if iface == nil {
 		return nil, fmt.Errorf("fastscan: nil interface")
@@ -154,7 +155,8 @@ func StartFastScan(cfg *Config) (<-chan ScanResult, error) {
 	results := make(chan ScanResult, 1024)
 	pending := int64(len(targets))
 
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.ScanTimeout)
+	ctx, cancel, stopTimeout := scanContext(cfg)
+	done := make(chan error, 1)
 
 	// MAC propia para descartar reflejos (Regla 82).
 	var ownMAC [6]byte
@@ -224,13 +226,13 @@ func StartFastScan(cfg *Config) (<-chan ScanResult, error) {
 	// TX goroutine — pinneada, dirige las pasadas y backoff. Por defecto usa
 	// sendmmsg; TX_RING es opt-in y cae a sendmmsg si el setup falla.
 	if txRingEnabled {
-		go runTX(ctx, rc, txRing, targets, &pending, cfg, results, rxDone, cancel, closeTX, txCPU)
+		go runTX(ctx, rc, txRing, targets, &pending, cfg, results, rxDone, cancel, stopTimeout, done, closeTX, txCPU)
 	} else {
 		batcher := network.NewTXBatcher(rc.FD(), 32, frame)
-		go runTX(ctx, rc, batcher, targets, &pending, cfg, results, rxDone, cancel, closeTX, txCPU)
+		go runTX(ctx, rc, batcher, targets, &pending, cfg, results, rxDone, cancel, stopTimeout, done, closeTX, txCPU)
 	}
 
-	return results, nil
+	return &ScanStream{Results: results, Done: done}, nil
 }
 
 // pickAffinity devuelve los CPUs sugeridos para RX y TX. -1 = sin pin.
@@ -279,7 +281,7 @@ func runRX(
 	results chan<- ScanResult,
 	done chan<- struct{},
 	cpu int,
-	cancel context.CancelFunc,
+	cancel context.CancelCauseFunc,
 ) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -287,7 +289,7 @@ func runRX(
 	pinCurrentThreadTo(cpu, cfg.Verbosity)
 
 	// Timeout corto para que el bucle compruebe ctx periódicamente.
-	_ = rc.SetReadTimeoutMicro(50_000) // 50ms
+	if err := rc.SetReadTimeoutMicro(50_000); err != nil { cancel(fmt.Errorf("fastscan RX timeout: %w", err)); return }
 
 	var buf [128]byte // stack-allocated. Frame ARP + Eth = 60 bytes max.
 
@@ -304,12 +306,13 @@ func runRX(
 			if cfg.Verbosity >= 2 {
 				log.Printf("fastscan RX: %v", err)
 			}
+			cancel(fmt.Errorf("fastscan RX: %w", err))
 			return
 		}
 		if n == 0 {
 			continue // timeout
 		}
-		processARPReply(buf[:n], ownMAC, targets, index, pending, cfg, results, cancel)
+		processARPReply(ctx, buf[:n], ownMAC, targets, index, pending, cfg, results)
 	}
 }
 
@@ -329,7 +332,7 @@ func runRXRing(
 	results chan<- ScanResult,
 	done chan<- struct{},
 	cpu int,
-	cancel context.CancelFunc,
+	cancel context.CancelCauseFunc,
 ) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -338,7 +341,7 @@ func runRXRing(
 	pinCurrentThreadTo(cpu, cfg.Verbosity)
 
 	cb := func(payload []byte) {
-		processARPReply(payload, ownMAC, targets, index, pending, cfg, results, cancel)
+		processARPReply(ctx, payload, ownMAC, targets, index, pending, cfg, results)
 	}
 
 	for {
@@ -352,6 +355,7 @@ func runRXRing(
 			if cfg.Verbosity >= 2 {
 				log.Printf("fastscan RXRing: %v", err)
 			}
+			cancel(fmt.Errorf("fastscan RX ring: %w", err))
 			return
 		}
 	}
@@ -363,6 +367,7 @@ func runRXRing(
 // `pkt` puede apuntar a un buffer en stack (recvfrom) o a la mmap del
 // PACKET_MMAP (zero-copy). En ambos casos NO debe escribirse.
 func processARPReply(
+	ctx context.Context,
 	pkt []byte,
 	ownMAC *[6]byte,
 	targets []fastTarget,
@@ -370,9 +375,8 @@ func processARPReply(
 	pending *int64,
 	cfg *Config,
 	results chan<- ScanResult,
-	cancel context.CancelFunc,
 ) {
-	if len(pkt) < 42 {
+	if !validARPLayout(pkt, 14) {
 		return // trama demasiado corta para Eth+ARP
 	}
 	// El BPF kernel ya filtra ethertype=ARP + opcode=Reply, pero
@@ -398,21 +402,14 @@ func processARPReply(
 		return
 	}
 	t := &targets[idx]
-	// CAS para garantizar emit-once.
-	if !atomic.CompareAndSwapUint32(&t.replied, 0, 1) {
-		if cfg.Verbosity >= 2 {
-			log.Printf("fastscan: duplicate reply for %s ignored", network.BEToIPv4(senderIPBE))
-		}
-		return
+	sentNs := atomic.LoadInt64(&t.sentNs)
+	if sentNs == 0 { return } // ignore replies received before a probe
+	// Only the pending counter is deduplicated. Publish every valid reply
+	// so the shared result analyzer can detect conflicts and exact duplicates.
+	if atomic.CompareAndSwapUint32(&t.replied, 0, 1) {
+		atomic.AddInt64(pending, -1)
 	}
-	if atomic.AddInt64(pending, -1) == 0 {
-		cancel()
-	}
-
-	var rtt time.Duration
-	if sentNs := atomic.LoadInt64(&t.sentNs); sentNs != 0 {
-		rtt = time.Since(time.Unix(0, sentNs))
-	}
+	rtt := time.Since(time.Unix(0, sentNs))
 	// Cold path: formatear strings y consultar OUI.
 	ipStr := network.BEToIPv4(senderIPBE).String()
 	macStr := net.HardwareAddr(pkt[22:28]).String()
@@ -420,7 +417,7 @@ func processARPReply(
 	if cfg.VendorDB != nil {
 		vendor = cfg.VendorDB.Lookup(macStr)
 	}
-	results <- ScanResult{IP: ipStr, MAC: macStr, RTT: rtt, Vendor: vendor}
+	emitResult(ctx, results, ScanResult{IP: ipStr, MAC: macStr, RTT: rtt, Vendor: vendor})
 }
 
 // runTX bucle de transmisión con sendmmsg batching.
@@ -447,7 +444,9 @@ func runTX[T fastTXBackend](
 	cfg *Config,
 	results chan<- ScanResult,
 	rxDone <-chan struct{},
-	cancel context.CancelFunc,
+	cancel context.CancelCauseFunc,
+	stopTimeout context.CancelFunc,
+	done chan<- error,
 	closeTX func(),
 	cpu int,
 ) {
@@ -458,17 +457,18 @@ func runTX[T fastTXBackend](
 	// Cleanup ordenado al salir: cancelamos ctx → RX termina → cerramos
 	// results y socket.
 	defer func() {
-		cancel()
+		cancel(errScanComplete)
 		<-rxDone
-		close(results)
+		err := scanError(ctx)
+		stopTimeout()
 		closeTX()
 		_ = rc.Close()
+		close(results)
+		done <- err
+		close(done)
 	}()
 
 	interval := cfg.Interval
-	if interval <= 0 {
-		interval = 100 * time.Microsecond
-	}
 	retry := cfg.Retry
 	if retry < 1 {
 		retry = 1
@@ -482,34 +482,18 @@ func runTX[T fastTXBackend](
 		backoff = 1.0
 	}
 
-	// Feistel determinista para orden pseudoaleatorio sin allocs.
-	// Calculamos los bits mínimos para cubrir len(targets) y aplicamos
-	// cycle-walking si len no es potencia de 2.
-	n := uint32(len(targets))
-	bits := uint8(1)
-	for (uint32(1) << bits) < n {
-		bits++
-		if bits == 32 {
-			break
-		}
-	}
-	seed := uint32(cfg.RandomSeed)
-	if seed == 0 {
-		seed = 0x9E3779B1
-	}
-	fei := network.NewFeistel(seed, bits)
-	domSize := uint32(1) << bits
-
+	// The builder provides the order for both engines. Preserve it.
+	// An explicit per-packet interval requires single-packet sends. The
+	// unpaced path retains syscall batching.
 	batchCap := tx.Cap()
-	// Pacing por batch: si interval es por paquete, el delay entre batches es
-	// interval × batchCap (mantenemos el bandwidth solicitado).
-	batchInterval := interval * time.Duration(batchCap)
+	if interval > 0 { batchCap = 1 }
+	slots := make([]*fastTarget, batchCap)
+	prior := make([]int64, batchCap)
 
 	// AIMD adaptativo *[Regla 80]*: ante ENOBUFS aumentamos `extraSleep`
 	// aditivamente; en éxito decae multiplicativamente. Mantenemos el
 	// pacing dentro de un rango razonable para no inflar el tiempo total.
 	const (
-		aimdMin     = 0
 		aimdMax     = 5 * time.Millisecond
 		aimdAdd     = 100 * time.Microsecond
 		aimdDecay   = 0.95 // 5% de decay por flush exitoso
@@ -533,104 +517,51 @@ func runTX[T fastTXBackend](
 		// (sendmmsg parcial / ENOBUFS), compactamos los restantes al inicio
 		// del batch y reintentamos hasta `aimdRetries` veces. Cada reintento
 		// aplica AIMD sobre `extraSleep`.
-		flush := func() {
-			if pos == 0 {
-				return
-			}
-			now := time.Now()
-			if now.Before(nextDeadline) {
-				sleepUntil(nextDeadline, ctx)
-			}
-			if extraSleep > 0 {
-				time.Sleep(extraSleep)
-			}
-
+		flush := func() error {
+			if pos == 0 { return nil }
+			sleepUntil(nextDeadline, ctx)
+			if extraSleep > 0 && !sleepCtx(extraSleep, ctx) { return context.Cause(ctx) }
 			for try := 0; try < aimdRetries && pos > 0; try++ {
+				if ctx.Err() != nil { return context.Cause(ctx) }
+				// Timestamp immediately before submission, not while building or pacing.
+				now := time.Now().UnixNano()
+				for i := 0; i < pos; i++ { prior[i] = atomic.SwapInt64(&slots[i].sentNs, now) }
 				sent, err := tx.Flush(pos)
-				if cfg.ProgressBar != nil && sent > 0 {
-					cfg.ProgressBar.Add(sent)
-				}
-				if err == nil && sent == pos {
-					// Éxito total → decaer extraSleep.
-					if extraSleep > 0 {
-						extraSleep = time.Duration(float64(extraSleep) * aimdDecay)
-						if extraSleep < aimdMin {
-							extraSleep = aimdMin
-						}
-					}
+				if sent < 0 || sent > pos { sent = 0 }
+				for i := sent; i < pos; i++ { atomic.StoreInt64(&slots[i].sentNs, prior[i]) }
+				if cfg.ProgressBar != nil && sent > 0 { cfg.ProgressBar.Add(sent) }
+				if err != nil && !isBackpressure(err) { return fmt.Errorf("fastscan TX: %w", err) }
+				if sent == pos {
+					extraSleep = time.Duration(float64(extraSleep) * aimdDecay)
 					pos = 0
 					break
 				}
-				// Parcial o error → tratar ENOBUFS/EAGAIN como backpressure.
-				if isBackpressure(err) {
-					extraSleep += aimdAdd
-					if extraSleep > aimdMax {
-						extraSleep = aimdMax
-					}
-					if cfg.Verbosity >= 2 {
-						log.Printf("fastscan TX backpressure (try=%d sent=%d/%d): %v → extraSleep=%v",
-							try, sent, pos, err, extraSleep)
-					}
-				} else if err != nil {
-					if cfg.Verbosity >= 1 {
-						log.Printf("fastscan TX flush: %v", err)
-					}
-					// Error no recuperable: descartamos los pendientes
-					// para evitar bucle infinito.
-					pos = 0
-					return
-				}
-				// Compactar slots no enviados a [0..pos-sent) y reintentar.
-				if sent > 0 && sent < pos {
+				extraSleep += aimdAdd
+				if extraSleep > aimdMax { extraSleep = aimdMax }
+				if sent > 0 {
 					tx.Compact(sent, pos)
+					copy(slots, slots[sent:pos])
 				}
 				pos -= sent
-				if pos > 0 {
-					time.Sleep(extraSleep)
-				}
+				if !sleepCtx(extraSleep, ctx) { return context.Cause(ctx) }
 			}
-			// Si tras los reintentos quedan slots, los descartamos: el RX
-			// aún recibirá las respuestas si el batch anterior llegó, y la
-			// próxima pasada (retry) los reintentará.
-			if pos > 0 && cfg.Verbosity >= 1 {
-				log.Printf("fastscan TX: dropped %d slots after %d retries", pos, aimdRetries)
-			}
-			pos = 0
-			nextDeadline = time.Now().Add(batchInterval)
+			if pos > 0 { return fmt.Errorf("fastscan TX: %d packets unsent after %d attempts", pos, aimdRetries) }
+			nextDeadline = time.Now().Add(interval)
+			return nil
 		}
 
-		for i := uint32(0); i < domSize; i++ {
-			// Comprobación liviana de cancelación cada slot (Regla 55:
-			// la check pasiva es barata aquí porque el batch ya amortiza
-			// las syscalls).
-			if pos == 0 {
-				select {
-				case <-ctx.Done():
-					return
-				default:
-				}
-			}
-
-			idx := fei.Encrypt(i)
-			if idx >= n {
-				continue // cycle-walking para n no-potencia-de-2
-			}
-			t := &targets[idx]
-			if atomic.LoadUint32(&t.replied) == 1 {
-				continue
-			}
-
-			// Cargar slot del batch.
+		for i := range targets {
+			if ctx.Err() != nil { return }
+			t := &targets[i]
+			if atomic.LoadUint32(&t.replied) == 1 { continue }
 			tx.SetTargetAt(pos, t.ipBE)
-			atomic.StoreInt64(&t.sentNs, time.Now().UnixNano())
+			slots[pos] = t
 			pos++
-
 			if pos == batchCap {
-				flush()
+				if err := flush(); err != nil { cancel(err); return }
 			}
 		}
-		// Cola residual.
-		flush()
+		if err := flush(); err != nil { cancel(err); return }
 
 		// Espera para esta pasada con backoff acumulativo.
 		wait := time.Duration(float64(hostTO) * math.Pow(backoff, float64(pass)))

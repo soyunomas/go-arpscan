@@ -18,7 +18,7 @@ import (
 // y el motor original (gopacket/pcap). Si Fast está activado pero la
 // configuración no es soportable (vlan, llc, overrides…), cae al motor
 // original con un aviso. *[Regla 75: Fast-Path vs Slow-Path]*.
-func startScannerEngine(scanCfg *scanner.Config, verbosity int) (<-chan scanner.ScanResult, error) {
+func startScannerEngine(scanCfg *scanner.Config, verbosity int) (*scanner.ScanStream, error) {
 	if scanCfg.Fast {
 		if scanner.FastEligible(scanCfg) {
 			if verbosity >= 1 {
@@ -61,7 +61,8 @@ func (r *Runner) runScanMode() error {
 			log.Printf("Targets to scan: %d IPs", len(r.scanConfig.IPs))
 		}
 
-		allResults := r.runScanAndCollect()
+		allResults, err := r.runScanAndCollect()
+		if err != nil { return err }
 
 		if r.cfg.StateFilePath != "" {
 			if err := r.saveStateToFile(allResults, r.cfg.StateFilePath); err != nil {
@@ -93,7 +94,7 @@ func (r *Runner) runScanMode() error {
 			printResults(allResults, r.cfg)
 		}
 	} else {
-		r.runScanAndPrintRealTime()
+		if err := r.runScanAndPrintRealTime(); err != nil { return err }
 	}
 
 	if !isScriptingOutput(r.cfg) && r.cfg.StateFilePath == "" && !r.cfg.DiffMode {
@@ -102,7 +103,7 @@ func (r *Runner) runScanMode() error {
 	return nil
 }
 
-func (r *Runner) runScanAndPrintRealTime() {
+func (r *Runner) runScanAndPrintRealTime() error {
 	var f formatter.Formatter
 	if r.cfg.Plain {
 		f = formatter.NewPlainFormatter(r.cfg.ShowRTT)
@@ -110,19 +111,19 @@ func (r *Runner) runScanAndPrintRealTime() {
 		f = formatter.NewDefaultFormatter(r.cfg.ShowRTT)
 	}
 
-	resultsChan, err := startScannerEngine(r.scanConfig, r.cfg.VerboseCount)
-	if err != nil {
-		log.Fatalf("Error starting scan: %v", err)
-	}
+	stream, err := startScannerEngine(r.scanConfig, r.cfg.VerboseCount)
+	if err != nil { return err }
 
 	f.PrintHeader()
 
-	summaries := processResults(resultsChan, r.cfg.IgnoreDups, r.cfg.VerboseCount, f.PrintResult)
+	summaries := processResults(stream.Results, r.cfg.IgnoreDups, r.cfg.VerboseCount, f.PrintResult)
+	if err := <-stream.Done; err != nil { return err }
 
 	f.PrintFooter(summaries.ConflictSummaries, summaries.MultiIPSummaries)
+	return nil
 }
 
-func (r *Runner) runScanAndCollect() *AnalyzedResults {
+func (r *Runner) runScanAndCollect() (*AnalyzedResults, error) {
 	if r.cfg.ShowProgress && !isScriptingOutput(r.cfg) {
 		bar := progressbar.NewOptions(
 			len(r.scanConfig.IPs)*r.scanConfig.Retry,
@@ -135,16 +136,15 @@ func (r *Runner) runScanAndCollect() *AnalyzedResults {
 		r.scanConfig.ProgressBar = bar
 	}
 
-	resultsChan, err := startScannerEngine(r.scanConfig, r.cfg.VerboseCount)
-	if err != nil {
-		log.Fatalf("Error starting scan: %v", err)
-	}
+	stream, err := startScannerEngine(r.scanConfig, r.cfg.VerboseCount)
+	if err != nil { return nil, err }
 
 	var allResults []scanner.ScanResult
-	summaries := processResults(resultsChan, r.cfg.IgnoreDups, r.cfg.VerboseCount, func(result scanner.ScanResult) {
+	summaries := processResults(stream.Results, r.cfg.IgnoreDups, r.cfg.VerboseCount, func(result scanner.ScanResult) {
 		allResults = append(allResults, result)
 	})
 
+	if err := <-stream.Done; err != nil { return nil, err }
 	if r.scanConfig.ProgressBar != nil {
 		_ = r.scanConfig.ProgressBar.Finish()
 	}
@@ -153,7 +153,7 @@ func (r *Runner) runScanAndCollect() *AnalyzedResults {
 		Results:           allResults,
 		ConflictSummaries: summaries.ConflictSummaries,
 		MultiIPSummaries:  summaries.MultiIPSummaries,
-	}
+	}, nil
 }
 
 // processResults consume el canal de resultados, realiza el análisis en tiempo real

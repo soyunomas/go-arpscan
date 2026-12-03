@@ -147,7 +147,8 @@ func (r *Runner) runMonitorMode() error {
 
 	// Realizar un escaneo inicial para establecer la línea base
 	log.Println("Running initial scan to establish network baseline...")
-	initialScan := r.runScanAndCollect()
+	initialScan, err := r.runScanAndCollect()
+	if err != nil { return err }
 	for _, result := range initialScan.Results {
 		info := &monitorHostInfo{
 			MAC:      result.MAC,
@@ -242,7 +243,8 @@ func (r *Runner) runMonitorMode() error {
 
 		case <-ticker.C:
 			log.Printf("Starting periodic active probe (interval: %v)...", r.cfg.MonitorInterval)
-			activeScan := r.runScanAndCollect()
+			activeScan, err := r.runScanAndCollect()
+			if err != nil { return err }
 			currentScanHosts := make(map[string]scanner.ScanResult)
 			for _, result := range activeScan.Results {
 				currentScanHosts[result.IP] = result

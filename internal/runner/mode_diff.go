@@ -40,7 +40,8 @@ func (r *Runner) runDiffMode() error {
 	}
 
 	log.Printf("Starting new scan for comparison...")
-	allNewResults := r.runScanAndCollect()
+	allNewResults, err := r.runScanAndCollect()
+	if err != nil { return err }
 
 	newStateMap := make(map[string]hostInfo)
 	for _, res := range allNewResults.Results {

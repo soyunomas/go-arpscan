@@ -12,6 +12,6 @@ func FastEligible(cfg *Config) bool { return false }
 
 // StartFastScan: nunca debe ser invocado fuera de Linux; protegido por
 // FastEligible. Devolvemos error explícito por seguridad.
-func StartFastScan(cfg *Config) (<-chan ScanResult, error) {
+func StartFastScan(cfg *Config) (*ScanStream, error) {
 	return nil, errFastUnsupported
 }

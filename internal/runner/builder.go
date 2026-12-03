@@ -207,13 +207,18 @@ func buildScannerConfig(cfg *config.ResolvedConfig, args []string) (*scanner.Con
 		// Tiempo total de transmisión (nº hosts * intervalo * intentos)
 		txTime := time.Duration(numHosts) * interval * time.Duration(cfg.Retry)
 
-		// Tiempo de espera para el ÚLTIMO paquete (Backoff acumulado)
-		lastPacketWait := time.Duration(float64(cfg.HostTimeout) * math.Pow(cfg.BackoffFactor, float64(cfg.Retry-1)))
+		// Both engines wait after each pass, not only after the final one.
+		var totalWait time.Duration
+		for pass := 0; pass < cfg.Retry; pass++ {
+			wait := float64(cfg.HostTimeout) * math.Pow(cfg.BackoffFactor, float64(pass))
+			if wait < 0 || math.IsNaN(wait) || math.IsInf(wait, 0) || wait >= float64(math.MaxInt64-int64(totalWait)) { return nil, fmt.Errorf("scan timeout overflow") }
+			totalWait += time.Duration(wait)
+		}
 
 		// Buffer de seguridad mínimo (Deadlines ajustados)
-		safetyBuffer := 100 * time.Millisecond
+		safetyBuffer := 250*time.Millisecond + txTime/10
 
-		calculatedTimeout := txTime + lastPacketWait + safetyBuffer
+		calculatedTimeout := txTime + totalWait + safetyBuffer
 
 		// Mínimo absoluto para redes muy pequeñas
 		if calculatedTimeout < 1*time.Second {
