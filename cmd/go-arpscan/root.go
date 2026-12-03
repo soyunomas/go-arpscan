@@ -119,11 +119,11 @@ go-arpscan must be run as root.`,
 		// La variable global 'cfg' será reemplazada por la configuración completamente cargada.
 		cfg, err = config.Load(cmd)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 
 		if err := cli.ValidateFlags(cfg, args); err != nil {
-			log.Fatal(err)
+			return err
 		}
 
 		// Configurar el modo de color según la configuración resuelta
@@ -135,12 +135,13 @@ go-arpscan must be run as root.`,
 		case "auto":
 			// El comportamiento por defecto de la librería es auto.
 		default:
-			log.Fatalf("Invalid value for --color: %s. Use 'auto', 'on', or 'off'.", cfg.ColorMode)
+			return fmt.Errorf("invalid --color: %s (use auto, on, or off)", cfg.ColorMode)
 		}
+		return nil
 	},
 
 	// Run contiene la lógica principal de la aplicación.
-	Run: func(cmd *cobra.Command, args []string) {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		if !cfg.UpdateVendors && os.Geteuid() != 0 {
 			return fmt.Errorf("this program must be run as root")
 		}
