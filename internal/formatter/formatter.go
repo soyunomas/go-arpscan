@@ -23,9 +23,21 @@ type JSONResult struct {
 	Status string `json:"status,omitempty"`
 }
 
+type ScanCounts struct {
+	Targets int `json:"targets"`
+	RespondingIPs int `json:"responding_ips"`
+	DevicesFound int `json:"devices_found"`
+	ConflictingIPs int `json:"conflicting_ips"`
+}
+
+func PrintCounts(counts ScanCounts) {
+	log.Printf("Scan completed. Devices found: %d (unique MACs); responding IPs: %d/%d; conflicting IPs: %d.", counts.DevicesFound, counts.RespondingIPs, counts.Targets, counts.ConflictingIPs)
+}
+
 type JSONOutput struct {
 	Results []JSONResult `json:"results"`
 	Summary struct {
+		ScanCounts
 		Conflicts []string `json:"conflicts,omitempty"`
 		MultiIP   []string `json:"multi_ip,omitempty"`
 	} `json:"summary"`
@@ -53,7 +65,7 @@ var (
 type Formatter interface {
 	PrintHeader()
 	PrintResult(result scanner.ScanResult)
-	PrintFooter(conflictSummaries []string, multiIPSummaries []string)
+	PrintFooter(conflictSummaries []string, multiIPSummaries []string, counts ScanCounts)
 }
 
 // --- Default Formatter ---
@@ -129,7 +141,7 @@ func (f *DefaultFormatter) PrintResult(result scanner.ScanResult) {
 	f.printRow(result.IP, result.MAC, result.RTT.String(), result.Status, result.Vendor, true)
 }
 
-func (f *DefaultFormatter) PrintFooter(conflictSummaries []string, multiIPSummaries []string) {
+func (f *DefaultFormatter) PrintFooter(conflictSummaries []string, multiIPSummaries []string, counts ScanCounts) {
 	if len(conflictSummaries) > 0 {
 		fmt.Println()
 		log.Printf(warnColor("WARNING: Detected %d IP conflicts."), len(conflictSummaries))
@@ -144,6 +156,7 @@ func (f *DefaultFormatter) PrintFooter(conflictSummaries []string, multiIPSummar
 			log.Printf("[%d] %s", i+1, infoColor(summary))
 		}
 	}
+	PrintCounts(counts)
 }
 
 // --- Quiet Formatter ---
@@ -154,7 +167,7 @@ func (f *QuietFormatter) PrintHeader()   {}
 func (f *QuietFormatter) PrintResult(result scanner.ScanResult) {
 	fmt.Printf("%s\t%s\n", result.IP, result.MAC)
 }
-func (f *QuietFormatter) PrintFooter(conflictSummaries []string, multiIPSummaries []string) {}
+func (f *QuietFormatter) PrintFooter(conflictSummaries []string, multiIPSummaries []string, counts ScanCounts) { PrintCounts(counts) }
 
 // --- Plain Formatter ---
 type PlainFormatter struct{ *DefaultFormatter }
@@ -166,7 +179,7 @@ func (f *PlainFormatter) PrintHeader() {}
 func (f *PlainFormatter) PrintResult(result scanner.ScanResult) {
 	f.DefaultFormatter.printRow(result.IP, result.MAC, result.RTT.String(), result.Status, result.Vendor, false)
 }
-func (f *PlainFormatter) PrintFooter(conflictSummaries []string, multiIPSummaries []string) {}
+func (f *PlainFormatter) PrintFooter(conflictSummaries []string, multiIPSummaries []string, counts ScanCounts) { PrintCounts(counts) }
 
 // --- CSV Formatter ---
 type CSVFormatter struct{ writer *csv.Writer }
@@ -184,8 +197,9 @@ func (f *CSVFormatter) PrintResult(result scanner.ScanResult) {
 		result.Status,
 	})
 }
-func (f *CSVFormatter) PrintFooter(conflictSummaries []string, multiIPSummaries []string) {
+func (f *CSVFormatter) PrintFooter(conflictSummaries []string, multiIPSummaries []string, counts ScanCounts) {
 	f.writer.Flush()
+	PrintCounts(counts)
 }
 
 // --- JSON Formatter ---
@@ -211,10 +225,11 @@ func (f *JSONFormatter) PrintResult(result scanner.ScanResult) {
 	})
 }
 
-func (f *JSONFormatter) PrintFooter(conflictSummaries []string, multiIPSummaries []string) {
+func (f *JSONFormatter) PrintFooter(conflictSummaries []string, multiIPSummaries []string, counts ScanCounts) {
 	output := JSONOutput{
 		Results: f.results,
 	}
+	output.Summary.ScanCounts = counts
 	output.Summary.Conflicts = conflictSummaries
 	output.Summary.MultiIP = multiIPSummaries
 

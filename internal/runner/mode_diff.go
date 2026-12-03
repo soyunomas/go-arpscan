@@ -76,6 +76,7 @@ func (r *Runner) runDiffMode() error {
 		hasChanges = true
 	}
 
+	formatter.PrintCounts(allNewResults.Counts)
 	if !hasChanges {
 		log.Println("No network changes detected.")
 	}

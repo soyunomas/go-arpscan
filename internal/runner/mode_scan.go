@@ -35,6 +35,7 @@ func startScannerEngine(scanCfg *scanner.Config, verbosity int) (*scanner.ScanSt
 
 // AnalyzedResults contiene los resultados del escaneo junto con los resúmenes de análisis.
 type AnalyzedResults struct {
+	Counts formatter.ScanCounts
 	Results           []scanner.ScanResult
 	ConflictSummaries []string
 	MultiIPSummaries  []string
@@ -42,6 +43,7 @@ type AnalyzedResults struct {
 
 // analysisSummaries es una estructura interna para pasar los resúmenes.
 type analysisSummaries struct {
+	Counts formatter.ScanCounts
 	ConflictSummaries []string
 	MultiIPSummaries  []string
 }
@@ -66,11 +68,11 @@ func (r *Runner) runScanMode() error {
 
 		if r.cfg.StateFilePath != "" {
 			if err := r.saveStateToFile(allResults, r.cfg.StateFilePath); err != nil {
-				// Es una advertencia, no un error fatal, para no interrumpir otros flujos.
-				log.Printf("Warning: could not save state file: %v", err)
+				return err
 			}
 			if !r.cfg.ShowProgress && !isScriptingOutput(r.cfg) {
-				return nil // Si solo queríamos guardar, hemos terminado.
+				formatter.PrintCounts(allResults.Counts)
+				return nil
 			}
 		}
 
@@ -89,7 +91,7 @@ func (r *Runner) runScanMode() error {
 			for _, res := range allResults.Results {
 				f.PrintResult(res)
 			}
-			f.PrintFooter(allResults.ConflictSummaries, allResults.MultiIPSummaries)
+			f.PrintFooter(allResults.ConflictSummaries, allResults.MultiIPSummaries, allResults.Counts)
 		} else {
 			printResults(allResults, r.cfg)
 		}
@@ -97,9 +99,6 @@ func (r *Runner) runScanMode() error {
 		if err := r.runScanAndPrintRealTime(); err != nil { return err }
 	}
 
-	if !isScriptingOutput(r.cfg) && r.cfg.StateFilePath == "" && !r.cfg.DiffMode {
-		log.Println("Scan completed.")
-	}
 	return nil
 }
 
@@ -119,7 +118,8 @@ func (r *Runner) runScanAndPrintRealTime() error {
 	summaries := processResults(stream.Results, r.cfg.IgnoreDups, r.cfg.VerboseCount, f.PrintResult)
 	if err := <-stream.Done; err != nil { return err }
 
-	f.PrintFooter(summaries.ConflictSummaries, summaries.MultiIPSummaries)
+	summaries.Counts.Targets = len(r.scanConfig.IPs)
+	f.PrintFooter(summaries.ConflictSummaries, summaries.MultiIPSummaries, summaries.Counts)
 	return nil
 }
 
@@ -149,7 +149,9 @@ func (r *Runner) runScanAndCollect() (*AnalyzedResults, error) {
 		_ = r.scanConfig.ProgressBar.Finish()
 	}
 
+	summaries.Counts.Targets = len(r.scanConfig.IPs)
 	return &AnalyzedResults{
+		Counts: summaries.Counts,
 		Results:           allResults,
 		ConflictSummaries: summaries.ConflictSummaries,
 		MultiIPSummaries:  summaries.MultiIPSummaries,
@@ -159,76 +161,48 @@ func (r *Runner) runScanAndCollect() (*AnalyzedResults, error) {
 // processResults consume el canal de resultados, realiza el análisis en tiempo real
 // y llama a una función de callback para cada resultado procesado.
 func processResults(resultsChan <-chan scanner.ScanResult, ignoreDups bool, verboseCount int, resultCallback func(scanner.ScanResult)) analysisSummaries {
-	seenIPs := make(map[string]string)
+	seenIPs := make(map[string]map[string]struct{})
 	seenMACs := make(map[string][]string)
 	var conflictSummaries []string
+	conflictingIPs := 0
 
 	for result := range resultsChan {
-		// 1. Detección de Conflictos y Duplicados (Jerarquía estricta)
-		if previousMAC, found := seenIPs[result.IP]; found {
-			// Caso A: La IP ya ha sido vista.
-			if previousMAC != result.MAC {
-				// Conflicto de IP: Misma IP, diferente MAC.
-				result.Status = "(CONFLICT)"
-				summary := fmt.Sprintf("%s is in use by %s and %s", result.IP, previousMAC, result.MAC)
-				conflictSummaries = append(conflictSummaries, summary)
-			} else {
-				// Duplicado Exacto: Misma IP, misma MAC.
-				if ignoreDups {
-					if verboseCount >= 1 {
-						log.Printf("Duplicate response for %s (%s) ignored.", result.IP, result.MAC)
-					}
-					continue // Saltamos el callback y el resto de lógica
-				}
-				result.Status = "(DUPLICATE)"
-
-				// IMPORTANTE: Si es un duplicado exacto, NO seguimos comprobando Multi-IP.
-				// Simplemente imprimimos que es un duplicado y pasamos al siguiente.
-				resultCallback(result)
-				continue
-			}
-		} else {
-			// Caso B: Primera vez que vemos esta IP.
-			seenIPs[result.IP] = result.MAC
+		macs := seenIPs[result.IP]
+		if macs == nil {
+			macs = make(map[string]struct{})
+			seenIPs[result.IP] = macs
 		}
-
-		// 2. Detección de Multi-IP (Una MAC tiene varias IPs)
-		// Solo llegamos aquí si NO es un duplicado exacto (o es la primera vez, o es un conflicto).
-
-		ipsForMAC := seenMACs[result.MAC]
-		isNewIPForThisMAC := true
-
-		// Verificamos si esta IP ya estaba registrada para esta MAC
-		for _, seenIP := range ipsForMAC {
-			if seenIP == result.IP {
-				isNewIPForThisMAC = false
-				break
-			}
+		if _, duplicate := macs[result.MAC]; duplicate {
+			if ignoreDups { continue }
+			result.Status = "(DUPLICATE)"
+			resultCallback(result)
+			continue
 		}
-
-		if isNewIPForThisMAC {
-			seenMACs[result.MAC] = append(ipsForMAC, result.IP)
-
-			// Si esta MAC ya tiene más de una IP asociada, y el status actual está limpio,
-			// marcamos como Multi-IP.
-			if len(seenMACs[result.MAC]) > 1 && result.Status == "" {
-				result.Status = "(Multi-IP)"
-			}
+		if len(macs) > 0 {
+			if len(macs) == 1 { conflictingIPs++ }
+			result.Status = "(CONFLICT)"
+			previous := make([]string, 0, len(macs))
+			for mac := range macs { previous = append(previous, mac) }
+			sort.Strings(previous)
+			conflictSummaries = append(conflictSummaries, fmt.Sprintf("%s is in use by %s and %s", result.IP, strings.Join(previous, ", "), result.MAC))
 		}
-
+		macs[result.MAC] = struct{}{}
+		seenMACs[result.MAC] = append(seenMACs[result.MAC], result.IP)
+		if len(seenMACs[result.MAC]) > 1 && result.Status == "" { result.Status = "(Multi-IP)" }
 		resultCallback(result)
 	}
-
 	var multiIPSummaries []string
-	for mac, seenIPsForMac := range seenMACs {
-		if len(seenIPsForMac) > 1 {
-			summary := fmt.Sprintf("MAC %s responds for multiple IPs: %s", mac, strings.Join(seenIPsForMac, ", "))
-			multiIPSummaries = append(multiIPSummaries, summary)
+	for mac, ips := range seenMACs {
+		if len(ips) > 1 {
+			sort.Strings(ips)
+			multiIPSummaries = append(multiIPSummaries, fmt.Sprintf("MAC %s responds for multiple IPs: %s", mac, strings.Join(ips, ", ")))
 		}
 	}
-
+	sort.Strings(multiIPSummaries)
+	sort.Strings(conflictSummaries)
 	return analysisSummaries{
-		ConflictSummaries: conflictSummaries,
-		MultiIPSummaries:  multiIPSummaries,
+		Counts: formatter.ScanCounts{RespondingIPs:len(seenIPs),DevicesFound:len(seenMACs),ConflictingIPs:conflictingIPs},
+		ConflictSummaries:conflictSummaries,
+		MultiIPSummaries:multiIPSummaries,
 	}
 }

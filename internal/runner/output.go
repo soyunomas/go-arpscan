@@ -13,6 +13,7 @@ import (
 
 func (r *Runner) saveStateToFile(analyzed *AnalyzedResults, filePath string) error {
 	output := formatter.JSONOutput{}
+	output.Summary.ScanCounts = analyzed.Counts
 	output.Summary.Conflicts = analyzed.ConflictSummaries
 	output.Summary.MultiIP = analyzed.MultiIPSummaries
 	output.Results = make([]formatter.JSONResult, len(analyzed.Results))
@@ -60,7 +61,7 @@ func printResults(analyzed *AnalyzedResults, cfg *config.ResolvedConfig) {
 	for _, result := range analyzed.Results {
 		f.PrintResult(result)
 	}
-	f.PrintFooter(analyzed.ConflictSummaries, analyzed.MultiIPSummaries)
+	f.PrintFooter(analyzed.ConflictSummaries, analyzed.MultiIPSummaries, analyzed.Counts)
 }
 
 func printScanHeader(scancfg *scanner.Config, cfg *config.ResolvedConfig) {

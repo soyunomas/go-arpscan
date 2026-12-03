@@ -7,10 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"go-arpscan/internal/scanner"
+	"go-arpscan/internal/formatter"
+	"io"
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"os/signal"
 	"strings"
 	"syscall"
@@ -77,7 +78,12 @@ func (r *Runner) dispatchEvent(event MonitorEvent) {
 
 	// 3. Enviar a webhook de forma asíncrona si está configurado
 	if r.cfg.WebhookURL != "" {
-		go r.sendWebhook(jsonData)
+		select {
+		case r.webhookSlots <- struct{}{}:
+			go func(){ defer func(){ <-r.webhookSlots }(); r.sendWebhook(jsonData) }()
+		default:
+			log.Print("WARNING (Webhook): concurrency limit reached; event remains available on stdout")
+		}
 	}
 }
 
@@ -113,6 +119,7 @@ func (r *Runner) sendWebhook(payload []byte) {
 		return
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		log.Printf("WARNING (Webhook): Non-success response (status %d) from %s", resp.StatusCode, r.cfg.WebhookURL)
@@ -123,24 +130,18 @@ func (r *Runner) sendWebhook(payload []byte) {
 func (r *Runner) runMonitorMode() error {
 	log.Printf("Starting monitor mode on interface %s. Press Ctrl+C to exit.", r.scanConfig.Interface.Name)
 	knownHosts := make(map[string]*monitorHostInfo) // Usamos punteros para poder modificar in-place.
-	arpPackets := make(chan *layers.ARP)
+	arpPackets := make(chan *layers.ARP, 256)
+	r.webhookSlots = make(chan struct{}, 8)
+	if r.cfg.MonitorInterval <= 0 { return fmt.Errorf("monitor interval must be positive") }
 
 	// <<< INICIO: VARIABLES PARA DETECCIÓN DE SPOOFING >>>
 	var monitoredGatewayIP net.IP
 	var monitoredGatewayMAC net.HardwareAddr
 	// <<< FIN: VARIABLES PARA DETECCIÓN DE SPOOFING >>>
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-
-	// Manejar Ctrl+C
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigs
-		log.Println("\nInterrupt signal received. Stopping monitor mode...")
-		cancel()
-	}()
+	r.scanConfig.Context = ctx
 
 	// Iniciar la escucha pasiva
 	go r.passiveARPListener(ctx, arpPackets)
@@ -156,6 +157,7 @@ func (r *Runner) runMonitorMode() error {
 			State:    HostStateActive,
 			LastSeen: time.Now(),
 		}
+		if _, exists := knownHosts[result.IP]; exists { continue }
 		knownHosts[result.IP] = info
 		r.dispatchEvent(MonitorEvent{Event: EventNewHost, IP: result.IP, MAC: info.MAC, Vendor: info.Vendor})
 	}
@@ -176,6 +178,7 @@ func (r *Runner) runMonitorMode() error {
 	}
 	// <<< FIN: LÓGICA DE LÍNEA BASE PARA EL GATEWAY >>>
 
+	formatter.PrintCounts(initialScan.Counts)
 	log.Printf("Baseline established. %d active hosts detected. Starting continuous monitoring.", len(knownHosts))
 
 	ticker := time.NewTicker(r.cfg.MonitorInterval)
@@ -187,7 +190,8 @@ func (r *Runner) runMonitorMode() error {
 		case <-ctx.Done():
 			return nil
 
-		case arpPacket := <-arpPackets:
+		case arpPacket, ok := <-arpPackets:
+			if !ok { if ctx.Err()!=nil { return nil }; return fmt.Errorf("passive ARP listener stopped") }
 			srcIP := net.IP(arpPacket.SourceProtAddress)
 			srcIPStr := srcIP.String()
 			srcMAC := net.HardwareAddr(arpPacket.SourceHwAddress)
@@ -206,7 +210,7 @@ func (r *Runner) runMonitorMode() error {
 					LegitimateMAC: monitoredGatewayMAC.String(),
 					AttackerMAC:   srcMACStr,
 				})
-				// Continuamos para que el host atacante (si es nuevo) también sea registrado.
+				continue // keep the established gateway baseline
 			}
 			// <<< FIN: HEURÍSTICA DE DETECCIÓN PASIVA >>>
 
@@ -316,6 +320,7 @@ func (r *Runner) runMonitorMode() error {
 					r.dispatchEvent(MonitorEvent{Event: EventNewHost, IP: ip, MAC: info.MAC, Vendor: info.Vendor, Notes: "Detected during active probe."})
 				}
 			}
+			formatter.PrintCounts(activeScan.Counts)
 			log.Println("Active probe completed.")
 		}
 	}
@@ -323,7 +328,8 @@ func (r *Runner) runMonitorMode() error {
 
 // passiveARPListener escucha pasivamente el tráfico ARP y envía los paquetes a un canal.
 func (r *Runner) passiveARPListener(ctx context.Context, arpChannel chan<- *layers.ARP) {
-	handle, err := pcap.OpenLive(r.scanConfig.Interface.Name, 1, true, pcap.BlockForever)
+	defer close(arpChannel)
+	handle, err := pcap.OpenLive(r.scanConfig.Interface.Name, 65535, true, 100*time.Millisecond)
 	if err != nil {
 		log.Printf("Critical error in passive listener: could not open pcap: %v", err)
 		return
@@ -335,29 +341,19 @@ func (r *Runner) passiveARPListener(ctx context.Context, arpChannel chan<- *laye
 		return
 	}
 
-	packetSource := gopacket.NewPacketSource(handle, handle.LinkType())
-	for {
+	for ctx.Err() == nil {
+		data, _, err := handle.ReadPacketData()
+		if err == pcap.NextErrorTimeoutExpired { continue }
+		if err != nil { log.Printf("passive ARP read: %v", err); return }
+		packet := gopacket.NewPacket(data, handle.LinkType(), gopacket.Default)
+		arp, ok := packet.Layer(layers.LayerTypeARP).(*layers.ARP)
+		if !ok || arp.AddrType != layers.LinkTypeEthernet || arp.Protocol != layers.EthernetTypeIPv4 ||
+			arp.HwAddressSize != 6 || arp.ProtAddressSize != 4 ||
+			(arp.Operation != 1 && arp.Operation != 2) ||
+			bytes.Equal(arp.SourceHwAddress, r.scanConfig.Interface.HardwareAddr) { continue }
 		select {
-		case <-ctx.Done():
-			return
-		case packet, ok := <-packetSource.Packets():
-			if !ok {
-				return
-			}
-			arpLayer := packet.Layer(layers.LayerTypeARP)
-			if arpLayer == nil {
-				continue
-			}
-			arp, _ := arpLayer.(*layers.ARP)
-
-			// Ignorar paquetes ARP enviados por nuestra propia interfaz
-			if bytes.Equal(arp.SourceHwAddress, r.scanConfig.Interface.HardwareAddr) {
-				continue
-			}
-
-			// Enviar una copia para evitar condiciones de carrera si el buffer del paquete es reutilizado
-			arpCopy := *arp
-			arpChannel <- &arpCopy
+		case arpChannel <- arp:
+		case <-ctx.Done(): return
 		}
 	}
 }

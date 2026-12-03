@@ -10,6 +10,7 @@ import (
 
 // Runner encapsula la lógica de ejecución de un escaneo.
 type Runner struct {
+	webhookSlots chan struct{}
 	cfg        *config.ResolvedConfig
 	args       []string
 	scanConfig *scanner.Config
