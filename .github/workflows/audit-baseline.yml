@@ -1,7 +1,7 @@
 name: Validation and release
 on:
   push:
-    branches: [audit-validation-20261203, main]
+    branches: [fix-iab-v1.4.1, main]
 permissions:
   contents: read
 jobs:
@@ -19,13 +19,22 @@ jobs:
       - run: go test -race ./...
       - run: make build
       - run: sudo bash run_all_tests.sh
+      - name: Validate update against live IEEE registries
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          bin/go-arpscan --update-vendors --ouifile "$tmp/oui.txt" --iabfile "$tmp/iab.txt"
+          test -s "$tmp/oui.txt"
+          test -s "$tmp/iab.txt"
+          test -s "$tmp/oui.txt.bin"
       - run: |
           make deb
           mkdir -p release-assets
-          cp dist/go-arpscan_1.4.0_amd64.deb release-assets/
-          tar -czf release-assets/go-arpscan_v1.4.0_linux_amd64.tar.gz -C bin go-arpscan
-          bin/go-arpscan --version | grep 'v1.4.0'
-          dpkg-deb --info release-assets/go-arpscan_1.4.0_amd64.deb
+          cp dist/go-arpscan_1.4.1_amd64.deb release-assets/
+          tar -czf release-assets/go-arpscan_v1.4.1_linux_amd64.tar.gz -C bin go-arpscan
+          bin/go-arpscan --version | grep 'v1.4.1'
+          dpkg-deb --info release-assets/go-arpscan_1.4.1_amd64.deb
           (cd release-assets && sha256sum *.deb *.tar.gz > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
@@ -33,9 +42,9 @@ jobs:
           path: release-assets/
   publish:
     needs: validation
-    if: github.ref == 'refs/heads/audit-validation-20261203'
+    if: github.ref == 'refs/heads/fix-iab-v1.4.1'
     concurrency:
-      group: go-arpscan-v1.4.0-publish
+      group: go-arpscan-v1.4.1-publish
       cancel-in-progress: false
     runs-on: ubuntu-22.04
     permissions:
@@ -53,16 +62,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_COMMIT: ${{ github.sha }}
-          ORIGINAL_MAIN: 43d249ebbd39a01958da4d44eee93313364dc556
+          ORIGINAL_MAIN: 95f3e039fe4e3719fd749d5964900dfd7a6ed50a
         run: |
           set -euo pipefail
           (cd release-assets && sha256sum --check SHA256SUMS)
-          candidate=$(git ls-remote origin refs/heads/audit-validation-20261203 | cut -f1)
+          candidate=$(git ls-remote origin refs/heads/fix-iab-v1.4.1 | cut -f1)
           current=$(git ls-remote origin refs/heads/main | cut -f1)
           test "$candidate" = "$RELEASE_COMMIT"
-          if gh release view v1.4.0 >/dev/null 2>&1; then
+          if gh release view v1.4.1 >/dev/null 2>&1; then
             test "$current" = "$RELEASE_COMMIT"
-            echo "v1.4.0 already exists; not overwriting it."
+            echo "v1.4.1 already exists; not overwriting it."
             exit 0
           fi
           if [[ "$current" != "$ORIGINAL_MAIN" && "$current" != "$RELEASE_COMMIT" ]]; then
@@ -74,5 +83,5 @@ jobs:
             git push origin "$RELEASE_COMMIT:refs/heads/main"
           fi
           test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$RELEASE_COMMIT"
-          gh release create v1.4.0 release-assets/* --target "$RELEASE_COMMIT" --title "go-arpscan v1.4.0" --notes "Validated Linux amd64 release: unique MAC device counts, consistent duplicate/conflict reporting, bounded IPv4 targets, cancellation and I/O errors, configuration fixes, isolated veth integration tests. Experimental TX_RING falls back to sendmmsg. Includes Debian package, tarball and SHA256 checksums."
-          gh release view v1.4.0 --json tagName,url,assets
+          gh release create v1.4.1 release-assets/* --target "$RELEASE_COMMIT" --title "go-arpscan v1.4.1" --notes "Fix IEEE IAB parsing and restore vendor database updates. Supports official two-line 36-bit assignments and existing compact prefixes. Regression tests and live IEEE update validation required before publication. Linux amd64 Debian package, tarball and SHA256 checksums."
+          gh release view v1.4.1 --json tagName,url,assets

@@ -35,15 +35,15 @@ Scan completed. Devices found: 2 (unique MACs); responding IPs: 3/256; conflicti
 
 ## Installation
 
-The [v1.4.0 release](https://github.com/soyunomas/go-arpscan/releases/tag/v1.4.0) includes a Debian package, Linux amd64 tarball and SHA-256 checksums. Linux amd64 is the validated release platform. Scanning requires root privileges.
+The [v1.4.1 release](https://github.com/soyunomas/go-arpscan/releases/tag/v1.4.1) includes a Debian package, Linux amd64 tarball and SHA-256 checksums. Linux amd64 is the validated release platform. Scanning requires root privileges.
 
 ### Debian / Ubuntu (amd64)
 
 ```bash
-curl -fLO https://github.com/soyunomas/go-arpscan/releases/download/v1.4.0/go-arpscan_1.4.0_amd64.deb
-curl -fLO https://github.com/soyunomas/go-arpscan/releases/download/v1.4.0/SHA256SUMS
+curl -fLO https://github.com/soyunomas/go-arpscan/releases/download/v1.4.1/go-arpscan_1.4.1_amd64.deb
+curl -fLO https://github.com/soyunomas/go-arpscan/releases/download/v1.4.1/SHA256SUMS
 sha256sum --ignore-missing --check SHA256SUMS
-sudo apt install ./go-arpscan_1.4.0_amd64.deb
+sudo apt install ./go-arpscan_1.4.1_amd64.deb
 go-arpscan --version
 ```
 
@@ -55,7 +55,7 @@ Install Go 1.22 or newer and enable CGO. On Debian/Ubuntu:
 sudo apt install build-essential libpcap-dev git make
 git clone https://github.com/soyunomas/go-arpscan.git
 cd go-arpscan
-git checkout v1.4.0
+git checkout v1.4.1
 make build
 sudo install -m 755 bin/go-arpscan /usr/local/bin/go-arpscan
 ```

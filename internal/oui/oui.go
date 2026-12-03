@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath" // <--- NUEVO IMPORT
 	"strings"
+	"strconv"
 	"time"
 )
 
@@ -248,7 +249,20 @@ func loadOUIMap(path string, verbosity int) (map[string]string, error) {
 	return vendors, nil
 }
 
-// loadIABMap carga el fichero IAB.
+// validHexPrefix validates a normalized hexadecimal assignment.
+func validHexPrefix(s string, length int) bool {
+	if len(s) != length {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if _, ok := hexNibble(s[i]); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// loadIABMap accepts IEEE two-line IAB records and compact 36-bit prefixes.
 func loadIABMap(path string, verbosity int) (map[string]string, error) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -258,21 +272,46 @@ func loadIABMap(path string, verbosity int) (map[string]string, error) {
 
 	vendors := make(map[string]string)
 	scanner := bufio.NewScanner(file)
+	var oui string
 	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.Contains(line, "(hex)") {
-			parts := strings.SplitN(line, "(hex)", 2)
-			if len(parts) != 2 {
+		line := strings.TrimSpace(scanner.Text())
+		if raw, vendor, ok := strings.Cut(line, "(hex)"); ok {
+			oui = ""
+			key := normalizeMAC(strings.TrimSpace(raw))
+			vendor = strings.TrimSpace(vendor)
+			if vendor == "" {
 				continue
 			}
-			iabRaw := strings.TrimSpace(parts[0])
-			vendor := strings.TrimSpace(parts[1])
-			// La clave es el prefijo de 9 caracteres normalizado.
-			key := normalizeMAC(iabRaw)
-			if len(key) == 9 {
+			switch {
+			case validHexPrefix(key, 9):
 				vendors[key] = vendor
+			case validHexPrefix(key, 6):
+				oui = key
 			}
+			continue
 		}
+		if raw, vendor, ok := strings.Cut(line, "(base 16)"); ok {
+			prefix := oui
+			oui = ""
+			if prefix == "" {
+				continue
+			}
+			lo, hi, ok := strings.Cut(strings.TrimSpace(raw), "-")
+			lo, hi = strings.ToUpper(strings.TrimSpace(lo)), strings.ToUpper(strings.TrimSpace(hi))
+			vendor = strings.TrimSpace(vendor)
+			if !ok || vendor == "" || !validHexPrefix(lo, 6) || !validHexPrefix(hi, 6) {
+				continue
+			}
+			start, _ := strconv.ParseUint(lo, 16, 24)
+			end, _ := strconv.ParseUint(hi, 16, 24)
+			// A 36-bit assignment spans exactly 4096 aligned EUI-48 addresses.
+			if start&0xFFF != 0 || end != start+0xFFF {
+				continue
+			}
+			vendors[prefix+lo[:3]] = vendor
+			continue
+		}
+		oui = ""
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("error reading: %w", err)

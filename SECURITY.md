@@ -14,7 +14,7 @@ If private vulnerability reporting is enabled, use the repository's [Security ta
 - Protect inventories, PCAPs, state files, webhook URLs/headers and credentials. Use trusted HTTPS endpoints and avoid putting secrets in logs or public reports.
 - Check command exit status and release checksums. Webhooks are best-effort; a gateway baseline is not an authoritative authentication source.
 
-The documented validated release is [v1.4.0](https://github.com/soyunomas/go-arpscan/releases/tag/v1.4.0), Linux amd64. Other platforms are not comprehensively tested. TX_RING is disabled.
+The documented validated release is [v1.4.1](https://github.com/soyunomas/go-arpscan/releases/tag/v1.4.1), Linux amd64. Other platforms are not comprehensively tested. TX_RING is disabled.
 
 ## Español
 

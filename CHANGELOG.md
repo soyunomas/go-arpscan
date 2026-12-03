@@ -2,7 +2,12 @@
 
 [Home](README.md) · [Español](README.es.md)
 
-## Unreleased — documentation
+## [v1.4.1](https://github.com/soyunomas/go-arpscan/releases/tag/v1.4.1)
+
+- Fix vendor updates: parse official IEEE IAB two-line ranges, preserving legacy compact prefixes and rejecting invalid downloads.
+- Regression coverage for range boundaries, malformed records and preservation of existing files; live registry update in release validation.
+
+## Documentation updates after v1.4.0
 
 - Bilingual READMEs with current installation and device-count examples.
 - Separate CLI, architecture, benchmarks, roadmap and security documents.
