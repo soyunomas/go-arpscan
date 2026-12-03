@@ -3,7 +3,6 @@ package scanner
 import (
  "context"
  "testing"
- "time"
 )
 
 func TestEmitResultCancellation(t *testing.T) {
