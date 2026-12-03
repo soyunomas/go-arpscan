@@ -34,10 +34,8 @@ func Load(cmd *cobra.Command) (*ResolvedConfig, error) {
 		return nil, err
 	}
 
-	// 4. Finalmente, leemos los valores de los flags de nuevo.
-	// Como los flags tienen la máxima prioridad, esto sobreescribirá cualquier
-	// valor que viniera de los ficheros de configuración.
-	loadFinalValuesFromFlags(cmd, cfg)
+	// Defaults and explicit flags were read before merging. Config/profile
+	// setters already honor Changed; re-reading defaults would erase the merge.
 
 	return cfg, nil
 }
@@ -399,8 +397,7 @@ func randomizeMAC(template string) (string, error) {
 // guarda en la struct ResolvedConfig.
 func loadFinalValuesFromFlags(cmd *cobra.Command, cfg *ResolvedConfig) {
 	// Esta función es la que realmente lee los valores de los flags.
-	// Se llama al principio para obtener los defaults, y al final para
-	// sobreescribir con los valores explícitos del usuario.
+	// Se llama antes de aplicar configuración y perfiles.
 	cfg.ConfigFilePath, _ = cmd.Flags().GetString("config")
 	cfg.ProfilesFilePath, _ = cmd.Flags().GetString("profiles")
 	cfg.ProfileName, _ = cmd.Flags().GetString("profile")

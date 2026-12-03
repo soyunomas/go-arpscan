@@ -97,6 +97,7 @@ deb: build
 
 	$(eval DEB_BUILD_DIR := $(DIST_DIR)/deb/$(APP_NAME)_$(DEB_VERSION)_amd64)
 
+	@rm -rf $(DEB_BUILD_DIR)
 	# Estructura
 	@mkdir -p $(DEB_BUILD_DIR)/DEBIAN
 	@mkdir -p $(DEB_BUILD_DIR)$(INSTALL_BIN_DIR)
@@ -121,16 +122,10 @@ deb: build
 	@echo "Section: net" >> $(DEB_BUILD_DIR)/DEBIAN/control
 	@echo "Priority: optional" >> $(DEB_BUILD_DIR)/DEBIAN/control
 	@echo "Architecture: amd64" >> $(DEB_BUILD_DIR)/DEBIAN/control
+	@echo "Depends: libpcap0.8 | libpcap0.8t64" >> $(DEB_BUILD_DIR)/DEBIAN/control
 	@echo "Maintainer: soyunomas <https://github.com/soyunomas/go-arpscan>" >> $(DEB_BUILD_DIR)/DEBIAN/control
 	@echo "Description: Escáner ARP rápido en Go." >> $(DEB_BUILD_DIR)/DEBIAN/control
 
-	# postinst (capabilities)
-	@echo "#!/bin/sh" > $(DEB_BUILD_DIR)/DEBIAN/postinst
-	@echo "set -e" >> $(DEB_BUILD_DIR)/DEBIAN/postinst
-	@echo "if [ \"\$$1\" = \"configure\" ]; then" >> $(DEB_BUILD_DIR)/DEBIAN/postinst
-	@echo "  command -v setcap >/dev/null && setcap cap_net_raw,cap_net_admin+eip $(INSTALL_BIN_DIR)/$(APP_NAME) || true" >> $(DEB_BUILD_DIR)/DEBIAN/postinst
-	@echo "fi" >> $(DEB_BUILD_DIR)/DEBIAN/postinst
-	@chmod 755 $(DEB_BUILD_DIR)/DEBIAN/postinst
 
 	# Build
 	@dpkg-deb --build $(DEB_BUILD_DIR) $(DIST_DIR)/$(APP_NAME)_$(DEB_VERSION)_amd64.deb

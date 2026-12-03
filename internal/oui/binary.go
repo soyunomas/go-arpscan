@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"unsafe"
 )
@@ -80,6 +81,7 @@ func loadBinDB(path string) (*binDB, error) {
 	if esize != binEntrySize {
 		return nil, fmt.Errorf("oui.bin: entrySize %d != %d", esize, binEntrySize)
 	}
+	if uint64(count) > uint64((len(raw)-binHeaderLen)/binEntrySize) { return nil, fmt.Errorf("oui.bin: invalid count %d",count) }
 	expected := binHeaderLen + int(count)*binEntrySize
 	if len(raw) < expected {
 		return nil, fmt.Errorf("oui.bin: size %d < expected %d", len(raw), expected)
@@ -180,9 +182,10 @@ func BuildBinFile(outPath string, ouiMap map[string]string) error {
 		copy(out[off+4:off+4+len(v)], v)
 		// resto NUL ya por construcción.
 	}
-	tmp := outPath + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, outPath)
+	tmp, err := os.CreateTemp(filepath.Dir(outPath), ".oui-*.tmp")
+	if err != nil { return err }; defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(out); err != nil { tmp.Close(); return err }
+	if err := tmp.Chmod(0644); err != nil { tmp.Close(); return err }
+	if err := tmp.Close(); err != nil { return err }
+	return os.Rename(tmp.Name(), outPath)
 }

@@ -127,13 +127,22 @@ func GetDefaultInterface() (*net.Interface, *net.IPNet, error) {
 		return nil, nil, fmt.Errorf("could not list network interfaces: %w", err)
 	}
 
+	// UDP connect performs a route lookup without sending any packet.
+	if conn, err := net.DialUDP("udp4",nil,&net.UDPAddr{IP:net.IPv4(192,0,2,1),Port:9}); err==nil {
+		local := conn.LocalAddr().(*net.UDPAddr).IP; conn.Close()
+		for _, iface := range ifaces {
+			if len(iface.HardwareAddr)!=6 || iface.Flags&net.FlagUp==0 { continue }
+			addrs,_ := iface.Addrs()
+			for _, a:=range addrs { if ipnet,ok:=a.(*net.IPNet);ok && ipnet.IP.Equal(local) { return &iface,ipnet,nil } }
+		}
+	}
 	for _, iface := range ifaces {
 		// Criterios para una buena interfaz por defecto:
 		// 1. Está activa (Up).
 		// 2. No es una interfaz de loopback.
 		// 3. Soporta multicast (un buen indicador de que es una interfaz "real").
 		// 4. Tiene al menos una dirección IPv4.
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagMulticast == 0 {
+		if len(iface.HardwareAddr) != 6 || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagMulticast == 0 {
 			continue
 		}
 

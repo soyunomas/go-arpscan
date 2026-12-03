@@ -9,8 +9,8 @@ Un escáner de red ARP rápido, moderno y concurrente escrito en Go, inspirado e
 ## Características Principales
 
 *   🚀 **Escaneo Concurrente de Alto Rendimiento**: Utiliza goroutines para enviar y recibir paquetes ARP a gran velocidad.
-*   ⚡ **Motor FAST para Linux (`--fast`)**: Usa Sockets `AF_PACKET`, BPF en kernel, frames ARP preconstruidos, `sendmmsg(2)` y orden Feistel O(1) para reducir syscalls y allocations en el hot path.
-*   🧪 **Rutas PACKET_MMAP Experimentales**: `GOARPSCAN_TPACKET=1` activa `TPACKET_V3 RX_RING`; `GOARPSCAN_TX_RING=1` activa `TPACKET_V2 TX_RING` como opt-in para pruebas comparativas.
+*   ⚡ **Motor FAST para Linux (`--fast`)**: Usa Sockets `AF_PACKET`, BPF en kernel, frames ARP preconstruidos, `sendmmsg(2)` y orden de objetivos determinista para reducir syscalls y allocations en el hot path.
+*   🧪 **Rutas PACKET_MMAP Experimentales**: `GOARPSCAN_TPACKET=1` activa `TPACKET_V3 RX_RING`; `GOARPSCAN_TX_RING=1` usa el fallback seguro `sendmmsg` (TX_RING desactivado temporalmente) como opt-in para pruebas comparativas.
 *   📡 **Monitorización Continua de Red (`--monitor`)**: Opera como un sensor de red persistente, combinando escucha pasiva y sondeos activos para detectar nuevos dispositivos, conflictos de IP y hosts desconectados en tiempo real, generando una salida de eventos en formato JSON.
 *   🛡️ **Detección de Suplantación ARP (`--detect-arp-spoofing`)**: En modo monitor, vigila activamente la MAC del gateway y genera alertas de alta severidad si detecta un intento de suplantación.
 *   ⚔️ **Módulo de Ataque Man-in-the-Middle**: Realiza ataques de suplantación ARP (`--spoof`) para interceptar tráfico entre dos objetivos, con gestión automática del reenvío de paquetes y limpieza segura.
@@ -39,9 +39,9 @@ Un escáner de red ARP rápido, moderno y concurrente escrito en Go, inspirado e
 | Motor | Plataforma | Uso | Notas |
 | :--- | :--- | :--- | :--- |
 | Estándar | Linux, BSD/macOS según soporte pcap | Por defecto | Usa `gopacket`/`pcap`; mantiene compatibilidad con VLAN, LLC, padding, spoofing de campos ARP y `pcapsavefile`. |
-| FAST | Linux | `--fast` | Usa `AF_PACKET`, BPF en kernel, frame ARP estático, targets en slice plano, `sendmmsg(2)` y orden Feistel. Cae al motor estándar si se piden modos incompatibles. |
+| FAST | Linux | `--fast` | Usa `AF_PACKET`, BPF en kernel, frame ARP estático, targets en slice plano, `sendmmsg(2)` y orden determinista. Cae al motor estándar si se piden modos incompatibles. |
 
-Las rutas PACKET_MMAP son opt-in para pruebas: `GOARPSCAN_TPACKET=1` activa `TPACKET_V3 RX_RING`; `GOARPSCAN_TX_RING=1` activa `TPACKET_V2 TX_RING`. Ambas deben tratarse como experimentales hasta validar perfiles en la red real.
+Las rutas PACKET_MMAP son opt-in para pruebas: `GOARPSCAN_TPACKET=1` activa `TPACKET_V3 RX_RING`; `GOARPSCAN_TX_RING=1` usa el fallback seguro `sendmmsg` (TX_RING desactivado temporalmente). Ambas deben tratarse como experimentales hasta validar perfiles en la red real.
 
 ### Benchmark histórico
 
@@ -74,7 +74,7 @@ Descarga el binario para tu sistema operativo y arquitectura desde la [página d
 
 ### Opción 2: Desde Fuente
 
-Necesitas tener [Go](https://golang.org/doc/install) (versión 1.18 o superior) instalado.
+Necesitas tener [Go](https://golang.org/doc/install) (versión 1.22 o superior) instalado.
 
 ```bash
 # 1. Clona el repositorio
@@ -539,7 +539,7 @@ A continuación se detalla el estado actual y las funcionalidades futuras planif
 *   [✅] **Orden pseudoaleatorio O(1)**: Feistel determinista con `--randomseed`, sin shuffle O(N).
 *   [✅] **OUI binario lazy**: índice `.bin` ordenado para búsqueda binaria zero-alloc cuando está disponible.
 *   [✅] **RX_RING experimental**: `GOARPSCAN_TPACKET=1` activa `TPACKET_V3 RX_RING` con fallback a `recvfrom`.
-*   [✅] **TX_RING experimental**: `GOARPSCAN_TX_RING=1` activa `TPACKET_V2 TX_RING` con fallback a `sendmmsg`.
+*   [✅] **TX_RING experimental**: `GOARPSCAN_TX_RING=1` usa el fallback seguro `sendmmsg` (TX_RING desactivado temporalmente) con fallback a `sendmmsg`.
 *   [✅] **CPU affinity opt-out**: RX/TX pinneados cuando es posible; `GOARPSCAN_NOAFFINITY=1` lo desactiva.
 *   [✅] **PGO y profiling**: targets `make profile`, `make build-pgo`, flag `--cpuprofile` y scripts `profile_fast.sh`/`profile_tx_compare.sh`.
 *   [⏳] **Decisión TX_RING como default**: pendiente de perfiles repetibles. En la medición local `sendmmsg` acumuló 600 ms de CPU muestreada y `TX_RING` 390 ms, pero `TXRing.Flush` siguió acumulando 170 ms y `Syscall6` 190 ms; por ahora permanece opt-in.
@@ -568,3 +568,11 @@ Este proyecto está fuertemente inspirado por la funcionalidad y robustez de la 
 ## Licencia
 
 Este proyecto está bajo la Licencia MIT. Ver el fichero `LICENSE` para más detalles.
+
+## Resumen del escaneo (v1.4.0)
+
+Al finalizar, se muestra `Devices found` (MAC únicas), IPs que respondieron, objetivos y conflictos. Las salidas CSV, plana y quiet mantienen sus registros en stdout y el resumen va a stderr. JSON y ficheros de estado incluyen `summary.devices_found`, `responding_ips`, `targets` y `conflicting_ips`. Una MAC con varias IP cuenta una vez; no equivale necesariamente a un dispositivo físico.
+
+Los objetivos IPv4 se limitan a 1.048.576 por escaneo; las exclusiones inválidas generan un error. El orden normal es ascendente; `--random --randomseed` permite repetir la permutación. Una interrupción o error de E/S no se presenta como un escaneo satisfactorio. TX_RING permanece desactivado mientras se resuelven sus problemas de fiabilidad; se utiliza `sendmmsg`. El intervalo positivo se respeta por paquete; con intervalo cero se utiliza batching.
+
+La suite `sudo bash run_all_tests.sh` utiliza exclusivamente namespaces y un enlace veth aislados; no escanea la LAN. Los binarios de release se generan desde el código validado.

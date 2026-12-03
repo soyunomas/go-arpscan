@@ -131,6 +131,7 @@ func parseARPPacket(data []byte) int {
 			return -1
 		}
 		// Decodificación de LLC: DSAP (0xAA), SSAP (0xAA), Control (0x03)
+		if proto < 36 || int(proto) > len(data)-off { return -1 }
 		if data[off] == 0xAA && data[off+1] == 0xAA && data[off+2] == 0x03 && data[off+3] == 0 && data[off+4] == 0 && data[off+5] == 0 {
 			// Decodificación de SNAP: OUI (3 bytes), Protocolo (2 bytes)
 			snapProto := binary.BigEndian.Uint16(data[off+6 : off+8])
@@ -216,6 +217,8 @@ func validateScan(cfg *Config) error {
 		cfg.BackoffFactor <= 0 || math.IsNaN(cfg.BackoffFactor) || math.IsInf(cfg.BackoffFactor, 0) {
 		return fmt.Errorf("scan: invalid timing configuration")
 	}
+	if cfg.Retry > 1000 || float64(cfg.HostTimeout)*math.Pow(cfg.BackoffFactor,float64(cfg.Retry-1)) >= float64(math.MaxInt64) { return fmt.Errorf("scan: retry timeout overflow") }
+	if cfg.Snaplen < 42 { return fmt.Errorf("scan: capture length must be at least 42 bytes") }
 	if cfg.ArpSPA != nil && cfg.ArpSPA.To4() == nil { return fmt.Errorf("scan: invalid source IPv4 address") }
 	return nil
 }
@@ -275,7 +278,7 @@ func StartScan(cfg *Config) (*ScanStream, error) {
 		pendingTargets := int64(len(targetList))
 		var wgListener sync.WaitGroup
 		wgListener.Add(1)
-		go listener(ctx, &wgListener, handle, cfg, targets, results, pcapWriter, &pendingTargets, cancel)
+		go listener(ctx, &wgListener, handle, cfg, targets, results, pcapWriter, &pendingTargets, cancel, ifaceIPv4)
 		defer func() {
 			cancel(errScanComplete)
 			wgListener.Wait()
@@ -497,11 +500,22 @@ func (b *standardPacketBuilder) serialize(srcIP, dstIP net.IP) ([]byte, error) {
 	if err := gopacket.SerializeLayers(b.buf, b.opts, b.layers[:b.layerCount]...); err != nil {
 		return nil, err
 	}
-	return b.buf.Bytes(), nil
+	packet := b.buf.Bytes()
+	arpOff := 14
+	if b.cfg.VlanID >= 0 { arpOff += 4 }
+	if b.cfg.UseLLC {
+		length := 36 + len(b.cfg.PaddingData)
+		if length > 1500 { return nil, fmt.Errorf("LLC payload exceeds 1500 bytes") }
+		binary.BigEndian.PutUint16(packet[arpOff-2:arpOff], uint16(length))
+		arpOff += 8
+	}
+	// gopacket FixLengths normalizes ARP sizes; preserve requested wire values.
+	packet[arpOff+4], packet[arpOff+5] = b.cfg.ArpHardwareLen, b.cfg.ArpProtocolLen
+	return packet, nil
 }
 
 // listener recibe paquetes utilizando el parser manual multi-formato de alto rendimiento.
-func listener(ctx context.Context, wg *sync.WaitGroup, handle *pcap.Handle, cfg *Config, targets map[[4]byte]*Target, results chan<- ScanResult, pcapWriter *pcapgo.Writer, pendingTargets *int64, cancel context.CancelCauseFunc) {
+func listener(ctx context.Context, wg *sync.WaitGroup, handle *pcap.Handle, cfg *Config, targets map[[4]byte]*Target, results chan<- ScanResult, pcapWriter *pcapgo.Writer, pendingTargets *int64, cancel context.CancelCauseFunc, ifaceIPv4 net.IP) {
 	defer wg.Done()
 
 	for {
@@ -541,6 +555,12 @@ func listener(ctx context.Context, wg *sync.WaitGroup, handle *pcap.Handle, cfg 
 				continue
 			}
 
+			sha := cfg.Interface.HardwareAddr
+			if cfg.ArpSHA != nil { sha = cfg.ArpSHA }
+			spa := ifaceIPv4
+			if cfg.ArpSPA != nil { spa = cfg.ArpSPA.To4() }
+			if cfg.ArpSPADest { spa = arpSPA }
+			if !bytes.Equal(data[arpOff+18:arpOff+24], sha) || !bytes.Equal(data[arpOff+24:arpOff+28], spa) { continue }
 			key := ipToKey(arpSPA)
 			target, found := targets[key]
 			if !found {

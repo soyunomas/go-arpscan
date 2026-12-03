@@ -1,20 +1,55 @@
-name: Audit baseline
+name: Validation and release
 on:
   push:
-    branches: [audit-validation-20261203]
+    branches: [audit-validation-20261203, main]
 permissions:
   contents: read
 jobs:
-  baseline:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  validation:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: sudo apt-get update && sudo apt-get install -y libpcap-dev
+      - run: sudo apt-get update && sudo apt-get install -y libpcap-dev iproute2
       - run: go vet ./...
       - run: go test ./...
       - run: go test -race ./...
-      - run: go build ./cmd/go-arpscan
+      - run: make build
+      - run: sudo bash run_all_tests.sh
+      - run: |
+          make deb
+          mkdir -p release-assets
+          cp dist/go-arpscan_1.4.0_amd64.deb release-assets/
+          tar -czf release-assets/go-arpscan_v1.4.0_linux_amd64.tar.gz -C bin go-arpscan
+          bin/go-arpscan --version | grep 'v1.4.0'
+          dpkg-deb --info release-assets/go-arpscan_1.4.0_amd64.deb
+          (cd release-assets && sha256sum *.deb *.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: validated-linux-amd64
+          path: release-assets/
+  publish:
+    needs: validation
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: validated-linux-amd64
+          path: release-assets
+      - name: Publish v1.4.0 if absent
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          if gh release view v1.4.0 >/dev/null 2>&1; then
+            echo "v1.4.0 already exists; not overwriting it."
+            exit 0
+          fi
+          gh release create v1.4.0 release-assets/* --target "$RELEASE_COMMIT" --title "go-arpscan v1.4.0" --notes "Validated Linux amd64 release: unique MAC device counts, consistent duplicate/conflict reporting, bounded IPv4 targets, cancellation and I/O errors, configuration fixes, isolated veth integration tests. Experimental TX_RING falls back to sendmmsg. Includes Debian package, tarball and SHA256 checksums."

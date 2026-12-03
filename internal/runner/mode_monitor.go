@@ -165,15 +165,17 @@ func (r *Runner) runMonitorMode() error {
 	// <<< INICIO: LÓGICA DE LÍNEA BASE PARA EL GATEWAY >>>
 	if r.cfg.DetectArpSpoofing {
 		monitoredGatewayIP = net.ParseIP(r.cfg.MonitorGatewayIP)
-		if gwInfo, found := knownHosts[r.cfg.MonitorGatewayIP]; found {
+		if monitoredGatewayIP.To4()==nil { return fmt.Errorf("invalid monitor gateway IPv4") }
+		if gwInfo, found := knownHosts[monitoredGatewayIP.String()]; found {
+			for _, result := range initialScan.Results { if result.IP == monitoredGatewayIP.String() && result.MAC != gwInfo.MAC { return fmt.Errorf("ambiguous gateway MAC in initial scan") } }
 			var err error
 			monitoredGatewayMAC, err = net.ParseMAC(gwInfo.MAC)
 			if err != nil {
-				log.Fatalf("Critical error: could not parse gateway MAC %q during initialization.", gwInfo.MAC)
+				return fmt.Errorf("could not parse gateway MAC %q during initialization", gwInfo.MAC)
 			}
 			log.Printf("ARP spoofing protection enabled for gateway %s -> %s", monitoredGatewayIP, monitoredGatewayMAC)
 		} else {
-			log.Fatalf("Critical error: specified gateway %s was not found in the initial scan. Protection cannot be enabled.", r.cfg.MonitorGatewayIP)
+			return fmt.Errorf("gateway %s was not found in the initial scan", r.cfg.MonitorGatewayIP)
 		}
 	}
 	// <<< FIN: LÓGICA DE LÍNEA BASE PARA EL GATEWAY >>>
@@ -248,7 +250,7 @@ func (r *Runner) runMonitorMode() error {
 		case <-ticker.C:
 			log.Printf("Starting periodic active probe (interval: %v)...", r.cfg.MonitorInterval)
 			activeScan, err := r.runScanAndCollect()
-			if err != nil { return err }
+			if err != nil { if ctx.Err()!=nil { return nil }; return err }
 			currentScanHosts := make(map[string]scanner.ScanResult)
 			for _, result := range activeScan.Results {
 				currentScanHosts[result.IP] = result

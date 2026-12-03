@@ -109,7 +109,7 @@ go-arpscan must be run as root.`,
 
 	// PersistentPreRun se ejecuta después de parsear los flags pero antes de Run.
 	// Es el lugar ideal para cargar y validar la configuración.
-	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		if versionFlag {
 			fmt.Printf("go-arpscan version %s\n", version)
 			os.Exit(0)
@@ -142,17 +142,17 @@ go-arpscan must be run as root.`,
 	// Run contiene la lógica principal de la aplicación.
 	Run: func(cmd *cobra.Command, args []string) {
 		if !cfg.UpdateVendors && os.Geteuid() != 0 {
-			log.Fatal("This program must be run as root.")
+			return fmt.Errorf("this program must be run as root")
 		}
 
 		if cpuProfilePath != "" {
 			f, err := os.Create(cpuProfilePath)
 			if err != nil {
-				log.Fatalf("Could not create --cpuprofile %s: %v", cpuProfilePath, err)
+				return fmt.Errorf("could not create --cpuprofile %s: %w", cpuProfilePath, err)
 			}
 			if err := pprof.StartCPUProfile(f); err != nil {
 				_ = f.Close()
-				log.Fatalf("Could not start CPU profile: %v", err)
+				return fmt.Errorf("could not start CPU profile: %w", err)
 			}
 			defer func() {
 				pprof.StopCPUProfile()
@@ -165,13 +165,11 @@ go-arpscan must be run as root.`,
 		// Creamos una instancia del Runner, el orquestador principal.
 		appRunner, err := runner.New(cfg, args)
 		if err != nil {
-			log.Fatalf("Error initializing application: %v", err)
+			return fmt.Errorf("initializing application: %w", err)
 		}
 
 		// Ejecutamos la lógica principal.
-		if err := appRunner.Run(); err != nil {
-			log.Fatalf("Runtime error: %v", err)
-		}
+		return appRunner.Run()
 	},
 }
 

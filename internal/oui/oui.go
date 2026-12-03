@@ -61,6 +61,17 @@ func NewVendorDB(ouiPath, iabPath, macPath string, verbosity int) (*VendorDB, er
 	if ouiPath != "" && len(db.ouiVendors) > 0 {
 		binPath := ouiPath + ".bin"
 		bdb, berr := loadBinDB(binPath)
+		// Check the index against the authoritative source, not just its timestamp.
+		if bdb != nil {
+			if bdb.count != len(db.ouiVendors) { bdb = nil } else {
+				for k, v := range db.ouiVendors {
+					a, ok1 := hex2(k[0], k[1]); b, ok2 := hex2(k[2], k[3]); c, ok3 := hex2(k[4], k[5])
+					if !ok1 || !ok2 || !ok3 { bdb = nil; break }
+					if len(v)>binVendorLen { v = v[:binVendorLen] }
+					if got, ok := bdb.lookup([3]byte{a,b,c}); !ok || got != v { bdb=nil; break }
+				}
+			}
+		}
 		if berr != nil {
 			if verbosity >= 1 {
 				log.Printf("Invalid OUI bin (%v); regenerating", berr)
@@ -174,6 +185,7 @@ func (db *VendorDB) Lookup(mac string) string {
 			goto fallback
 		}
 		if vendor, ok := db.ouiBin.lookup(p); ok {
+			if len(vendor) == binVendorLen { if full, found := db.ouiVendors[normMAC[:6]]; found { return full } }
 			return vendor
 		}
 	}
@@ -412,13 +424,19 @@ func writeFileAtomic(path string, r io.Reader, fileType string) error {
 		}
 	}()
 
-	if _, err = io.Copy(tmp, r); err != nil {
+	const maxVendorFile = 64 << 20
+	n, err := io.Copy(tmp, io.LimitReader(r, maxVendorFile+1))
+	if err != nil || n > maxVendorFile {
+		if err == nil { err = fmt.Errorf("vendor file exceeds %d bytes", maxVendorFile) }
 		_ = tmp.Close()
 		return fmt.Errorf("failed to save %s file: %w", fileType, err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("failed to close temporary %s file: %w", fileType, err)
 	}
+	var entries map[string]string
+	switch fileType { case "OUI": entries, err = loadOUIMap(tmpName, 0); case "IAB": entries, err = loadIABMap(tmpName,0) }
+	if (fileType=="OUI" || fileType=="IAB") && (err!=nil || len(entries)==0) { return fmt.Errorf("invalid %s vendor data: no usable entries (%v)",fileType,err) }
 	if err := os.Chmod(tmpName, 0o644); err != nil {
 		return fmt.Errorf("failed to set permissions for %s: %w", fileType, err)
 	}

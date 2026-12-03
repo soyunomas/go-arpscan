@@ -22,6 +22,7 @@ package scanner
 
 import (
 	"context"
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -41,7 +42,7 @@ import (
 // FastEligible decide si la configuración es soportada por el motor rápido.
 // Si retorna false, el caller debe usar StartScan (motor original).
 func FastEligible(cfg *Config) bool {
-	if cfg.UseLLC || cfg.VlanID != -1 {
+	if cfg == nil || cfg.UseLLC || cfg.VlanID != -1 || (cfg.Snaplen > 0 && cfg.Snaplen < 60) {
 		return false
 	}
 	if len(cfg.PaddingData) != 0 {
@@ -120,6 +121,9 @@ func StartFastScan(cfg *Config) (*ScanStream, error) {
 		return nil, fmt.Errorf("fastscan: interface has no IPv4")
 	}
 
+	copyCfg := *cfg
+	copyCfg.ArpSPA = srcIP
+	cfg = &copyCfg
 	// Frame ARP estático. Solo offset [38..42] se mutará en el hot-path.
 	frame, err := network.BuildARPFrame(nil, iface.HardwareAddr, srcIP, nil, 1)
 	if err != nil {
@@ -168,40 +172,15 @@ func StartFastScan(cfg *Config) (*ScanStream, error) {
 	rxCPU, txCPU := pickAffinity()
 
 	closeTX := func() {}
-	txRingEnabled := false
-	var txRing *network.TXRing
 	if os.Getenv("GOARPSCAN_TX_RING") == "1" {
-		txRC, err := network.OpenRaw(iface, false)
-		if err != nil {
-			if cfg.Verbosity >= 1 {
-				log.Printf("fastscan: TX_RING socket unavailable (%v); using sendmmsg", err)
-			}
-		} else {
-			ring, err := network.NewTXRing(txRC.FD(), 2048, 64, frame)
-			if err != nil {
-				if cfg.Verbosity >= 1 {
-					log.Printf("fastscan: TPACKET_V2 TX_RING unavailable (%v); using sendmmsg", err)
-				}
-				_ = txRC.Close()
-			} else {
-				if cfg.Verbosity >= 1 {
-					log.Println("fastscan: TX engine = TPACKET_V2 TX_RING (mmap).")
-				}
-				txRing = ring
-				txRingEnabled = true
-				closeTX = func() {
-					_ = ring.Close()
-					_ = txRC.Close()
-				}
-			}
-		}
+		log.Print("Warning: experimental TX_RING disabled; using sendmmsg.")
 	}
 
 	// Selección de motor RX: por defecto recvfrom (probado). Opt-in al
 	// PACKET_MMAP TPACKET_V3 vía GOARPSCAN_TPACKET=1. Cualquier fallo en el
 	// setup del ring cae al path por defecto sin perder funcionalidad.
 	rxDone := make(chan struct{})
-	if os.Getenv("GOARPSCAN_TPACKET") == "1" {
+	if os.Getenv("GOARPSCAN_TPACKET") == "1" && cfg.HostTimeout >= 150*time.Millisecond {
 		ring, err := network.NewRXRing(rc.FD(),
 			1<<22, // blockSize: 4 MiB
 			4,     // blockNr: 4 bloques (16 MiB total mmap)
@@ -225,12 +204,8 @@ func StartFastScan(cfg *Config) (*ScanStream, error) {
 
 	// TX goroutine — pinneada, dirige las pasadas y backoff. Por defecto usa
 	// sendmmsg; TX_RING es opt-in y cae a sendmmsg si el setup falla.
-	if txRingEnabled {
-		go runTX(ctx, rc, txRing, targets, &pending, cfg, results, rxDone, cancel, stopTimeout, done, closeTX, txCPU)
-	} else {
-		batcher := network.NewTXBatcher(rc.FD(), 32, frame)
-		go runTX(ctx, rc, batcher, targets, &pending, cfg, results, rxDone, cancel, stopTimeout, done, closeTX, txCPU)
-	}
+	batcher := network.NewTXBatcher(rc.FD(), 32, frame)
+	go runTX(ctx, rc, batcher, targets, &pending, cfg, results, rxDone, cancel, stopTimeout, done, closeTX, txCPU)
 
 	return &ScanStream{Results: results, Done: done}, nil
 }
@@ -243,26 +218,27 @@ func pickAffinity() (rxCPU, txCPU int) {
 	if os.Getenv("GOARPSCAN_NOAFFINITY") != "" {
 		return -1, -1
 	}
-	n := runtime.NumCPU()
-	if n < 2 {
-		return -1, -1
-	}
-	return n - 1, n - 2
+	var allowed unix.CPUSet
+	if unix.SchedGetaffinity(0, &allowed) != nil { return -1, -1 }
+	last, previous := -1, -1
+	for i := 0; i < 1024; i++ { if allowed.IsSet(i) { previous, last = last, i } }
+	if previous < 0 { return -1, -1 }
+	return last, previous
 }
 
 // pinCurrentThreadTo intenta fijar el thread OS actual al CPU `cpu`.
 // Si falla (permisos, núcleo offline) registra a verbosity≥2 y sigue.
 // Cero allocs en hot path: solo se llama una vez por goroutine.
-func pinCurrentThreadTo(cpu int, verbosity int) {
-	if cpu < 0 {
-		return
-	}
-	var set unix.CPUSet
-	set.Zero()
+func pinCurrentThreadTo(cpu int, verbosity int) func() {
+	if cpu < 0 { return func(){} }
+	var original, set unix.CPUSet
+	if unix.SchedGetaffinity(0, &original) != nil { return func(){} }
 	set.Set(cpu)
-	if err := unix.SchedSetaffinity(0, &set); err != nil && verbosity >= 2 {
-		log.Printf("fastscan: SchedSetaffinity(cpu=%d): %v", cpu, err)
+	if err := unix.SchedSetaffinity(0, &set); err != nil {
+		if verbosity >= 2 { log.Printf("fastscan affinity: %v", err) }
+		return func(){}
 	}
+	return func(){ if err := unix.SchedSetaffinity(0, &original); err != nil { log.Printf("fastscan restore affinity: %v", err) } }
 }
 
 // runRX bucle reactivo de recepción. Lee tramas ARP Reply, filtra reflejos,
@@ -286,7 +262,8 @@ func runRX(
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	defer close(done)
-	pinCurrentThreadTo(cpu, cfg.Verbosity)
+	restoreAffinity := pinCurrentThreadTo(cpu, cfg.Verbosity)
+	defer restoreAffinity()
 
 	// Timeout corto para que el bucle compruebe ctx periódicamente.
 	if err := rc.SetReadTimeoutMicro(50_000); err != nil { cancel(fmt.Errorf("fastscan RX timeout: %w", err)); return }
@@ -338,7 +315,8 @@ func runRXRing(
 	defer runtime.UnlockOSThread()
 	defer close(done)
 	defer ring.Close()
-	pinCurrentThreadTo(cpu, cfg.Verbosity)
+	restoreAffinity := pinCurrentThreadTo(cpu, cfg.Verbosity)
+	defer restoreAffinity()
 
 	cb := func(payload []byte) {
 		processARPReply(ctx, payload, ownMAC, targets, index, pending, cfg, results)
@@ -392,6 +370,7 @@ func processARPReply(
 		pkt[25] == ownMAC[3] && pkt[26] == ownMAC[4] && pkt[27] == ownMAC[5] {
 		return
 	}
+	if cfg.ArpSPA != nil && (!bytes.Equal(pkt[32:38], ownMAC[:]) || !bytes.Equal(pkt[38:42], cfg.ArpSPA.To4())) { return }
 	// Sender Protocol Address (offset 28..32) — IP del que respondió.
 	senderIPBE := binary.BigEndian.Uint32(pkt[28:32])
 	idx, ok := index[senderIPBE]
@@ -452,7 +431,8 @@ func runTX[T fastTXBackend](
 ) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	pinCurrentThreadTo(cpu, cfg.Verbosity)
+	restoreAffinity := pinCurrentThreadTo(cpu, cfg.Verbosity)
+	defer restoreAffinity()
 
 	// Cleanup ordenado al salir: cancelamos ctx → RX termina → cerramos
 	// results y socket.

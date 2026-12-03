@@ -236,6 +236,7 @@ func buildScannerConfig(cfg *config.ResolvedConfig, args []string) (*scanner.Con
 		}
 	}
 
+	if cfg.Snaplen < 42 || cfg.ArpHln < 0 || cfg.ArpHln > 255 || cfg.ArpPln < 0 || cfg.ArpPln > 255 || cfg.ArpOpCode < 0 || cfg.ArpOpCode > 65535 || cfg.ArpHrd < 0 || cfg.ArpHrd > 65535 { return nil, fmt.Errorf("invalid packet field or capture length") }
 	// --- Parsing de Paquetes ---
 	var finalArpSPA net.IP
 	var useArpSPADest bool
