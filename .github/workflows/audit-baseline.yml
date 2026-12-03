@@ -33,23 +33,46 @@ jobs:
           path: release-assets/
   publish:
     needs: validation
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/audit-validation-20261203'
+    concurrency:
+      group: go-arpscan-v1.4.0-publish
+      cancel-in-progress: false
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: validated-linux-amd64
           path: release-assets
-      - name: Publish v1.4.0 if absent
+      - name: Promote exactly the validated commit, then publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_COMMIT: ${{ github.sha }}
+          ORIGINAL_MAIN: 43d249ebbd39a01958da4d44eee93313364dc556
         run: |
+          set -euo pipefail
+          (cd release-assets && sha256sum --check SHA256SUMS)
+          candidate=$(git ls-remote origin refs/heads/audit-validation-20261203 | cut -f1)
+          current=$(git ls-remote origin refs/heads/main | cut -f1)
+          test "$candidate" = "$RELEASE_COMMIT"
           if gh release view v1.4.0 >/dev/null 2>&1; then
+            test "$current" = "$RELEASE_COMMIT"
             echo "v1.4.0 already exists; not overwriting it."
             exit 0
           fi
+          if [[ "$current" != "$ORIGINAL_MAIN" && "$current" != "$RELEASE_COMMIT" ]]; then
+            echo "main changed independently; refusing to push."
+            exit 1
+          fi
+          if [[ "$current" != "$RELEASE_COMMIT" ]]; then
+            git merge-base --is-ancestor "$current" "$RELEASE_COMMIT"
+            git push origin "$RELEASE_COMMIT:refs/heads/main"
+          fi
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$RELEASE_COMMIT"
           gh release create v1.4.0 release-assets/* --target "$RELEASE_COMMIT" --title "go-arpscan v1.4.0" --notes "Validated Linux amd64 release: unique MAC device counts, consistent duplicate/conflict reporting, bounded IPv4 targets, cancellation and I/O errors, configuration fixes, isolated veth integration tests. Experimental TX_RING falls back to sendmmsg. Includes Debian package, tarball and SHA256 checksums."
+          gh release view v1.4.0 --json tagName,url,assets
