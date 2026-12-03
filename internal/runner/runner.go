@@ -26,7 +26,7 @@ func New(cfg *config.ResolvedConfig, args []string) (*Runner, error) {
 	scanCfg, err := buildScannerConfig(cfg, args)
 	if err != nil {
 		// Ignoramos el error de "no se especificaron objetivos" si estamos en un modo exclusivo.
-		isExclusiveMode := cfg.SpoofTargetIP != "" || cfg.MonitorMode || cfg.DetectPromiscTargetIP != ""
+		isExclusiveMode := cfg.SpoofTargetIP != "" || cfg.DetectPromiscTargetIP != ""
 		if !isExclusiveMode || !errors.Is(err, errNoTargets) {
 			return nil, fmt.Errorf("failed to build application configuration: %w", err)
 		}

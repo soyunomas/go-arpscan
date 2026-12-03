@@ -86,6 +86,7 @@ func (f Feistel) Encrypt(i uint32) uint32 {
 	if f.size != 0 {
 		i &= f.size - 1
 	}
+	for {
 	l := (i >> f.half) & f.mask
 	r := i & f.mask
 	// 4 rondas Feistel
@@ -93,10 +94,9 @@ func (f Feistel) Encrypt(i uint32) uint32 {
 		l, r = r, l^(round(r, f.keys[k])&f.mask)
 	}
 	out := (l << f.half) | r
-	if f.size != 0 {
-		out &= f.size - 1
+	if f.size == 0 || out < f.size { return out }
+	i = out // cycle-walk instead of truncating the odd-width permutation
 	}
-	return out
 }
 
 // round es la función no-lineal F(r, k). Usamos un mix multiplicativo barato

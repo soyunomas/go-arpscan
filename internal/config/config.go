@@ -127,6 +127,7 @@ type ResolvedConfig struct {
 
 	// Scan Timing & Control
 	ScanTimeout   time.Duration
+	ScanTimeoutExplicit bool
 	HostTimeout   time.Duration
 	Retry         int
 	Interval      time.Duration

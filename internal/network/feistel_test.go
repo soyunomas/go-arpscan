@@ -7,7 +7,7 @@ import "testing"
 // [0, size) sin repetidos ni huecos. Esto es crítico: si el Feistel no es
 // biyectivo, el escáner se saltaría IPs o duplicaría tráfico.
 func TestFeistelBijection(t *testing.T) {
-	for _, bits := range []uint8{1, 2, 4, 8, 12, 16, 20} {
+	for _, bits := range []uint8{1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 19, 20} {
 		size := uint32(1) << bits
 		f := NewFeistel(0xDEADBEEF, bits)
 		seen := make([]bool, size)

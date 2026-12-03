@@ -3,6 +3,7 @@ package cli
 
 import (
 	"fmt"
+	"math"
 	"go-arpscan/internal/config"
 	"strconv"
 	"strings"
@@ -173,6 +174,7 @@ func ParseBandwidth(bwStr string) (int64, error) {
 		return 0, fmt.Errorf("invalid numeric part %q in bandwidth: %w", numPart, err)
 	}
 
+	if math.IsNaN(val) || math.IsInf(val,0) || val < 0 || val*multiplier >= float64(math.MaxInt64) { return 0,fmt.Errorf("invalid bandwidth: %q",bwStr) }
 	bitsPerSecond := int64(val * multiplier)
 	if bitsPerSecond < 0 {
 		return 0, fmt.Errorf("bandwidth cannot be negative")

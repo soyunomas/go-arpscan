@@ -184,6 +184,7 @@ func applyAppConfig(cmd *cobra.Command, cfg *ResolvedConfig, baseCfg *AppConfig)
 	}
 	if !cmd.Flags().Changed("scan-timeout") && baseCfg.Scan.ScanTimeout > 0 {
 		cfg.ScanTimeout = baseCfg.Scan.ScanTimeout
+		cfg.ScanTimeoutExplicit = true
 	}
 	if !cmd.Flags().Changed("retry") && baseCfg.Scan.Retry > 0 {
 		cfg.Retry = baseCfg.Scan.Retry
@@ -404,7 +405,10 @@ func loadFinalValuesFromFlags(cmd *cobra.Command, cfg *ResolvedConfig) {
 	cfg.ProfilesFilePath, _ = cmd.Flags().GetString("profiles")
 	cfg.ProfileName, _ = cmd.Flags().GetString("profile")
 	cfg.IfaceName, _ = cmd.Flags().GetString("interface")
-	cfg.ScanTimeout, _ = cmd.Flags().GetDuration("scan-timeout")
+	if cmd.Flags().Changed("scan-timeout") || !cfg.ScanTimeoutExplicit {
+		cfg.ScanTimeout, _ = cmd.Flags().GetDuration("scan-timeout")
+		cfg.ScanTimeoutExplicit = cmd.Flags().Changed("scan-timeout")
+	}
 	cfg.UseLocalnet, _ = cmd.Flags().GetBool("localnet")
 	cfg.FilePath, _ = cmd.Flags().GetString("file")
 	cfg.ExcludeTargets, _ = cmd.Flags().GetStringSlice("exclude")

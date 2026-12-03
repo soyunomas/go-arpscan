@@ -78,6 +78,7 @@ func buildScannerConfig(cfg *config.ResolvedConfig, args []string) (*scanner.Con
 				targets = append(targets, line)
 			}
 		}
+		if err := s.Err(); err != nil { return nil, fmt.Errorf("read targets file: %w", err) }
 	}
 	targets = append(targets, args...)
 
@@ -117,15 +118,15 @@ func buildScannerConfig(cfg *config.ResolvedConfig, args []string) (*scanner.Con
 			var excludedNets []*net.IPNet
 
 			for _, exclusion := range exclusionStrings {
-				if _, ipNet, err := net.ParseCIDR(exclusion); err == nil {
+				if _, ipNet, err := net.ParseCIDR(exclusion); err == nil && ipNet.IP.To4() != nil {
 					excludedNets = append(excludedNets, ipNet)
 					continue
 				}
-				if ip := net.ParseIP(exclusion); ip != nil {
+				if ip := net.ParseIP(exclusion); ip.To4() != nil {
 					excludedIPs[ip.String()] = struct{}{}
 					continue
 				}
-				log.Printf("Warning: invalid exclusion format, ignoring: %q", exclusion)
+				return nil, fmt.Errorf("invalid IPv4 exclusion: %q", exclusion)
 			}
 
 			if len(excludedIPs) > 0 || len(excludedNets) > 0 {
@@ -202,10 +203,13 @@ func buildScannerConfig(cfg *config.ResolvedConfig, args []string) (*scanner.Con
 
 	scanTimeout := cfg.ScanTimeout
 	// Cálculo ajustado del timeout global
-	if scanTimeout == 20*time.Second {
+	if !cfg.ScanTimeoutExplicit {
 		numHosts := len(ips)
 		// Tiempo total de transmisión (nº hosts * intervalo * intentos)
-		txTime := time.Duration(numHosts) * interval * time.Duration(cfg.Retry)
+		if interval < 0 || cfg.Retry < 1 || cfg.Retry > 1000 || cfg.HostTimeout <= 0 || cfg.BackoffFactor <= 0 { return nil, fmt.Errorf("invalid scan timing") }
+		txFloat := float64(numHosts)*float64(interval)*float64(cfg.Retry)
+		if txFloat >= float64(math.MaxInt64)/2 { return nil, fmt.Errorf("scan duration overflow") }
+		txTime := time.Duration(txFloat)
 
 		// Both engines wait after each pass, not only after the final one.
 		var totalWait time.Duration
@@ -218,6 +222,7 @@ func buildScannerConfig(cfg *config.ResolvedConfig, args []string) (*scanner.Con
 		// Buffer de seguridad mínimo (Deadlines ajustados)
 		safetyBuffer := 250*time.Millisecond + txTime/10
 
+		if totalWait > time.Duration(math.MaxInt64)-txTime-safetyBuffer { return nil, fmt.Errorf("scan duration overflow") }
 		calculatedTimeout := txTime + totalWait + safetyBuffer
 
 		// Mínimo absoluto para redes muy pequeñas
@@ -278,6 +283,7 @@ func buildScannerConfig(cfg *config.ResolvedConfig, args []string) (*scanner.Con
 		}
 	}
 
+	for name, mac := range map[string]net.HardwareAddr{"arpsha":finalArpSHA,"srcaddr":finalEthSrcMAC,"destaddr":finalEthDstMAC,"arptha":finalArpTHA} { if mac != nil && len(mac)!=6 { return nil,fmt.Errorf("--%s requires a 6-byte MAC",name) } }
 	parseHex16 := func(hexStr, flagName string) (uint16, error) {
 		val, err := strconv.ParseUint(strings.TrimPrefix(hexStr, "0x"), 16, 16)
 		if err != nil {
