@@ -1,134 +1,104 @@
-// internal/network/network.go
 package network
 
 import (
-	"bytes"
+	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
+	"time"
 )
 
-// ResolveTargets toma una lista de strings y los convierte en una lista única de IPs.
-// Soporta: IPs individuales, rangos de IP (1.1.1.1-1.1.1.10), CIDRs,
-// formato red:máscara (192.168.1.0:255.255.255.0, compatible con arp-scan)
-// y hostnames (a menos que numeric sea true).
-func ResolveTargets(targets []string, numeric bool, excludeBroadcast bool) ([]net.IP, error) {
-	ipMap := make(map[string]struct{})
+// MaxTargets bounds memory use before expanding address ranges.
+const MaxTargets = 1 << 20
 
-	for _, target := range targets {
-		// Intento 0: ¿Es notación red:máscara estilo arp-scan? (e.g., 192.168.1.0:255.255.255.0)
-		if idx := strings.Index(target, ":"); idx > 0 && strings.Count(target, ":") == 1 {
-			netStr, maskStr := target[:idx], target[idx+1:]
-			netIP := net.ParseIP(netStr)
-			maskIP := net.ParseIP(maskStr)
-			if netIP != nil && maskIP != nil && netIP.To4() != nil && maskIP.To4() != nil {
-				mask := net.IPv4Mask(maskIP.To4()[0], maskIP.To4()[1], maskIP.To4()[2], maskIP.To4()[3])
-				ipNet := &net.IPNet{IP: netIP.Mask(mask), Mask: mask}
-				ips, err := GetIPs(ipNet, excludeBroadcast)
-				if err != nil {
-					return nil, fmt.Errorf("error generating IPs for %s: %w", target, err)
-				}
-				for _, ip := range ips {
-					ipMap[ip.String()] = struct{}{}
-				}
+func ipv4Number(ip net.IP) uint64 { return uint64(binary.BigEndian.Uint32(ip.To4())) }
+func ipv4Address(n uint64) net.IP { return net.IPv4(byte(n>>24), byte(n>>16), byte(n>>8), byte(n)) }
+
+// ResolveTargets accepts IPv4 addresses, CIDRs, network:mask, ranges and DNS names.
+func ResolveTargets(targets []string, numeric bool, excludeBroadcast bool) ([]net.IP, error) {
+	seen := make(map[uint64]struct{})
+	add := func(start, end uint64) error {
+		if end < start || end-start+1 > MaxTargets {
+			return fmt.Errorf("invalid or oversized IPv4 range (limit %d)", MaxTargets)
+		}
+		for n := start; n <= end; n++ {
+			seen[n] = struct{}{}
+			if len(seen) > MaxTargets {
+				return fmt.Errorf("target limit exceeded (%d)", MaxTargets)
+			}
+		}
+		return nil
+	}
+	for _, raw := range targets {
+		target := strings.TrimSpace(raw)
+		if ip := net.ParseIP(target); ip != nil {
+			if ip.To4() == nil { return nil, fmt.Errorf("ARP requires IPv4: %q", target) }
+			if err := add(ipv4Number(ip), ipv4Number(ip)); err != nil { return nil, err }
+			continue
+		}
+		if strings.Contains(target, "/") || strings.Contains(target, ":") {
+			var subnet *net.IPNet
+			if strings.Contains(target, "/") {
+				_, n, err := net.ParseCIDR(target)
+				if err != nil { return nil, fmt.Errorf("invalid CIDR %q: %w", target, err) }
+				subnet = n
+			} else {
+				a, b, ok := strings.Cut(target, ":")
+				ip, mask := net.ParseIP(a).To4(), net.ParseIP(b).To4()
+				if !ok || ip == nil || mask == nil { return nil, fmt.Errorf("invalid IPv4 network:mask %q", target) }
+				subnet = &net.IPNet{IP: ip, Mask: net.IPMask(mask)}
+			}
+			start, end, err := subnetBounds(subnet, excludeBroadcast)
+			if err != nil { return nil, fmt.Errorf("%q: %w", target, err) }
+			if err := add(start, end); err != nil { return nil, err }
+			continue
+		}
+		if a, b, ok := strings.Cut(target, "-"); ok {
+			start, end := net.ParseIP(a), net.ParseIP(b)
+			if start != nil || end != nil {
+				if start.To4() == nil || end.To4() == nil { return nil, fmt.Errorf("invalid IPv4 range %q", target) }
+				if err := add(ipv4Number(start), ipv4Number(end)); err != nil { return nil, err }
 				continue
 			}
 		}
-
-		// Intento 1: ¿Es un rango de IP? (e.g., 192.168.1.10-192.168.1.20)
-		if strings.Contains(target, "-") {
-			parts := strings.Split(target, "-")
-			if len(parts) != 2 {
-				return nil, fmt.Errorf("malformed IP range: %s", target)
-			}
-			startIP := net.ParseIP(parts[0])
-			endIP := net.ParseIP(parts[1])
-			if startIP == nil || endIP == nil {
-				return nil, fmt.Errorf("invalid IP in range: %s", target)
-			}
-
-			if bytes.Compare(startIP, endIP) > 0 {
-				return nil, fmt.Errorf("range start IP is greater than end IP: %s", target)
-			}
-
-			for ip := startIP; bytes.Compare(ip, endIP) <= 0; inc(ip) {
-				ipCopy := make(net.IP, len(ip))
-				copy(ipCopy, ip)
-				ipMap[ipCopy.String()] = struct{}{}
-			}
-			continue
+		if numeric { return nil, fmt.Errorf("invalid numeric target %q", target) }
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", target)
+		cancel()
+		if err != nil || len(ips) == 0 { return nil, fmt.Errorf("could not resolve IPv4 target %q: %v", target, err) }
+		for _, ip := range ips {
+			if err := add(ipv4Number(ip), ipv4Number(ip)); err != nil { return nil, err }
 		}
-
-		// Intento 2: ¿Es una notación CIDR? (e.g., 192.168.1.0/24)
-		_, ipNet, err := net.ParseCIDR(target)
-		if err == nil {
-			ips, err := GetIPs(ipNet, excludeBroadcast)
-			if err != nil {
-				return nil, fmt.Errorf("error generating IPs for CIDR %s: %w", target, err)
-			}
-			for _, ip := range ips {
-				ipMap[ip.String()] = struct{}{}
-			}
-			continue
-		}
-
-		// Intento 3: ¿Es una IP individual? (e.g., 192.168.1.1)
-		ip := net.ParseIP(target)
-		if ip != nil {
-			ipMap[ip.String()] = struct{}{}
-			continue
-		}
-
-		// Intento 4 (último recurso): ¿Es un hostname? (Solo si --numeric no está activo)
-		if !numeric {
-			resolvedIPs, err := net.LookupIP(target)
-			if err == nil {
-				foundIPv4 := false
-				for _, resolvedIP := range resolvedIPs {
-					// Solo nos interesan las direcciones IPv4 para ARP
-					if resolvedIP.To4() != nil {
-						ipMap[resolvedIP.String()] = struct{}{}
-						foundIPv4 = true
-					}
-				}
-				if foundIPv4 {
-					continue
-				}
-			}
-		}
-
-		// Si llegamos aquí, no pudimos interpretar el target
-		return nil, fmt.Errorf("unrecognized target format or could not resolve: %s", target)
 	}
-
-	var result []net.IP
-	for ipStr := range ipMap {
-		result = append(result, net.ParseIP(ipStr))
-	}
+	ordered := make([]uint64, 0, len(seen))
+	for ip := range seen { ordered = append(ordered, ip) }
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+	result := make([]net.IP, 0, len(ordered))
+	for _, ip := range ordered { result = append(result, ipv4Address(ip)) }
 	return result, nil
 }
 
-func GetIPs(cidr *net.IPNet, excludeBroadcast bool) ([]net.IP, error) {
-	var ips []net.IP
-	for ip := cidr.IP.Mask(cidr.Mask); cidr.Contains(ip); inc(ip) {
-		dstIP := make(net.IP, len(ip))
-		copy(dstIP, ip)
-		ips = append(ips, dstIP)
-	}
-	if excludeBroadcast && len(ips) > 2 {
-		return ips[1 : len(ips)-1], nil
-	}
-	return ips, nil
+func subnetBounds(cidr *net.IPNet, excludeBroadcast bool) (uint64, uint64, error) {
+	if cidr == nil || cidr.IP.To4() == nil { return 0, 0, errors.New("IPv4 subnet required") }
+	ones, bits := cidr.Mask.Size()
+	if bits != 32 { return 0, 0, errors.New("non-contiguous or non-IPv4 mask") }
+	count := uint64(1) << uint(32-ones)
+	if count > MaxTargets { return 0, 0, fmt.Errorf("subnet exceeds %d target limit", MaxTargets) }
+	start := ipv4Number(cidr.IP.Mask(cidr.Mask))
+	end := start + count - 1
+	if excludeBroadcast && count > 2 { start++; end-- }
+	return start, end, nil
 }
 
-func inc(ip net.IP) {
-	for j := len(ip) - 1; j >= 0; j-- {
-		ip[j]++
-		if ip[j] > 0 {
-			break
-		}
-	}
+func GetIPs(cidr *net.IPNet, excludeBroadcast bool) ([]net.IP, error) {
+	start, end, err := subnetBounds(cidr, excludeBroadcast)
+	if err != nil { return nil, err }
+	ips := make([]net.IP, 0, int(end-start+1))
+	for n := start; n <= end; n++ { ips = append(ips, ipv4Address(n)) }
+	return ips, nil
 }
 
 func GetInterfaceByName(name string) (*net.Interface, *net.IPNet, error) {
